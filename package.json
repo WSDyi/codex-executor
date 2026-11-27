@@ -1,0 +1,27 @@
+{
+  "name": "codex-executor",
+  "version": "1.0.0",
+  "description": "Antigravity plugin that pairs Antigravity orchestration with Codex CLI execution under strict runtime guardrails and persistent workspace cache lanes.",
+  "type": "module",
+  "author": "WSDyi",
+  "homepage": "https://github.com/WSDyi/codex-executor#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/WSDyi/codex-executor.git"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node server/index.mjs",
+    "test": "node server/test-mcp.mjs"
+  },
+  "keywords": [
+    "antigravity",
+    "antigravity-plugin",
+    "codex",
+    "mcp",
+    "orchestrator"
+  ]
+}

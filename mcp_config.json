@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "codex-worker": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/server/index.mjs",
+        "--data-dir=${PLUGIN_DATA}"
+      ],
+      "env": {
+        "CODEX_DEFAULT_MODEL": "gpt-6.2-sol",
+        "CODEX_DEFAULT_REASONING_EFFORT": "max",
+        "CODEX_AUTO_ROTATE_TOKENS": "175000",
+        "CODEX_LANE_IDLE_MINUTES": "45",
+        "CODEX_DEFAULT_MAX_COMMANDS": "80"
+      }
+    }
+  }
+}

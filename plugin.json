@@ -1,0 +1,18 @@
+{
+  "name": "codex-executor",
+  "displayName": "Codex Executor",
+  "version": "1.0.0",
+  "description": "Antigravity orchestrator paired with Codex CLI as a guarded, cache-optimized execution engine. Antigravity owns planning, design, copywriting, and verification; Codex executes scoped engineering tasks via MCP with runtime guardrails, persistent workspace cache lanes, and parallel batch dispatch.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "WSDyi",
+    "url": "https://github.com/WSDyi"
+  },
+  "homepage": "https://github.com/WSDyi/codex-executor",
+  "repository": "https://github.com/WSDyi/codex-executor",
+  "suggestedPrompts": [
+    "检查 Codex Executor 运行状态与工作区缓存车道",
+    "拆解当前需求并指定文件白名单，派 Codex 执行实现并核验真实 diff",
+    "将独立模块拆为互不重叠的文件范围，并行调用 Codex 完成修改与测试"
+  ]
+}
