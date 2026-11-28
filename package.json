@@ -1,6 +1,6 @@
 {
   "name": "codex-executor",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Antigravity plugin that pairs Antigravity orchestration with Codex CLI execution under strict runtime guardrails and persistent workspace cache lanes.",
   "type": "module",
   "author": "WSDyi",

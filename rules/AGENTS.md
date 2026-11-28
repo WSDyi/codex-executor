@@ -17,10 +17,10 @@ When this plugin is enabled, **Antigravity (you) act as the Orchestrator** and *
 
 - **Default model & effort**: `gpt-6.2-sol` with `reasoning_effort: "max"` (`profile: "max"`), `model_reasoning_summary="none"`, `hide_agent_reasoning=true`, 2-field `{"ok","err"}` ACK, and `lean_mode: true`. Keep `reasoning_effort` consistent inside each lane to preserve prompt cache.
 - **Always scope write work orders**:
-  - Pass explicit `allowed_paths` (relative files or directory prefixes Codex may edit) and `forbidden_paths` (files that must stay untouched) whenever delegating file modifications.
+  - Pass explicit `allowed_paths` (including any intermediate build/render output directories the worker is expected to write) and `forbidden_paths` whenever delegating file modifications.
   - Keep `strict_guard: true` (default) so the MCP watchdog enforces:
-    1. Real-time blocking of destructive commands (`git reset --hard`, force push, root deletes, dotfile edits, remote script pipes).
-    2. File-scope verification with `auto_revert_violations` for unauthorized edits in Git repositories.
+    1. Real-time blocking of destructive shell commands (`git reset --hard`, force push, root deletes, dotfile edits, remote script pipes).
+    2. File-scope verification with `auto_revert_violations`, automatic isolation of overlapping sibling lanes, and filtering of OS/Office/runtime transient lock and temp files.
     3. Runaway loop circuit breaker (`max_commands` and consecutive identical failing command detection).
 - **Zero-trust verification**:
   - Always audit `guard_audit.passed`, `observed_evidence` (`files_changed`, `commands_executed`, `git_diff_stat`), and `cache_metrics`, plus direct `read_file` / `run_command` spot-checks on critical files.
@@ -31,7 +31,8 @@ When this plugin is enabled, **Antigravity (you) act as the Orchestrator** and *
 - **Reuse workspace cache lanes (`session_mode: "auto"`, default)**:
   - Sequential work orders in the same workspace automatically resume the warm thread for high prefix-cache hit rates.
   - Batch cohesive steps into one well-scoped Work Order rather than fragmented micro-calls.
-- **Parallel fan-out (`codex_batch_exec`)**:
-  - When a task decomposes into 2–4 independent modules with strictly disjoint `allowed_paths`, dispatch them concurrently via `codex_batch_exec` on dedicated lanes.
+  - For heavy compute, statistical, or build workloads (exceeding ~15–25 commands or ~15 minutes), split work into 2–3 sequential turns on the same `lane` so cached context is preserved while avoiding single-turn timeouts.
+- **Parallel fan-out (`codex_batch_exec` / concurrent async lanes)**:
+  - When a task decomposes into 2–4 independent modules with strictly disjoint `allowed_paths`, prefer `codex_batch_exec` on dedicated lanes. If launching concurrent `codex_exec(async: true)` workers in the same workspace, always declare explicit disjoint `allowed_paths` on every lane.
 - **Long-running supervision**:
   - Use `async: true` with `codex_job_status(job_id, wait_sec=30)` for long runs, and call `codex_job_cancel` immediately if live progress drifts.

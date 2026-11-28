@@ -15,7 +15,7 @@ Use this workflow when delegating concrete coding, refactoring, script execution
 
 Before calling `codex_exec` or `codex_batch_exec`:
 1. Inspect the target codebase (`read_file`) and finalize architecture, interfaces, UI tokens, and any user-facing text yourself.
-2. Specify explicit **`allowed_paths`** (e.g., `["src/parser.ts", "tests/parser.test.ts"]`) and **`forbidden_paths`** (e.g., `[".env", "package.json", "docs/"]`).
+2. Specify explicit **`allowed_paths`** (including expected intermediate/render output directories such as `_build/renders/`) and **`forbidden_paths`** (e.g., `[".env", "package.json", "docs/"]`).
 3. Keep `strict_guard: true` and `auto_revert_violations: true` (default when scope paths are provided).
 
 ## 2. Write Imperative, Unambiguous Work Orders
@@ -37,9 +37,10 @@ VERIFY:
 - **Sequential repository work (`codex_exec`, default `profile: "max"`, `session_mode: "auto"`)**:
   - Automatically reuses the workspace's warm cache lane for `(cwd, lane, model, effort, sandbox)`.
   - Batch cohesive steps (implement + wire + test + fix) into a single Work Order so internal tool iterations stay on one cached prefix.
-- **Parallel independent modules (`codex_batch_exec`)**:
+  - For heavy compute workloads (e.g., long statistical regressions, large data pipelines, or multi-stage builds exceeding ~20 commands or ~15 minutes), split execution into 2–3 sequential turns on the **same `lane`** to retain warm prefix caching without risking single-turn timeouts.
+- **Parallel independent modules (`codex_batch_exec` or concurrent `async: true` lanes)**:
   - Split independent subtasks with strictly disjoint `allowed_paths` and distinct `lane` names.
-  - `codex_batch_exec` validates path disjointness upfront, isolates concurrent sibling edits in Git, and returns consolidated ground-truth reports.
+  - Prefer `codex_batch_exec` for upfront disjoint-path validation; overlapping concurrent `codex_exec(async: true)` jobs in the same workspace are also tracked automatically by sibling-lane isolation when each lane declares explicit `allowed_paths`.
 - **Long-running tasks**:
   - Launch with `async: true` and `timeout_sec: 1200..3600`, monitor with `codex_job_status(job_id, wait_sec=30)`, and abort with `codex_job_cancel` if execution drifts.
 

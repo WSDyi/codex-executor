@@ -540,7 +540,7 @@ async function handleRequest(msg) {
           },
           serverInfo: {
             name: 'codex-worker',
-            version: '1.0.0',
+            version: '1.0.1',
           },
           instructions:
             'Guarded Codex CLI execution worker (default gpt-6.2-sol, reasoning_effort=max). Provide allowed_paths/forbidden_paths on write orders, audit guard_audit and observed_evidence, reuse workspace cache lanes, and use codex_batch_exec for disjoint parallel tasks.',

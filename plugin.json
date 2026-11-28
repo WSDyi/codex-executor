@@ -1,7 +1,7 @@
 {
   "name": "codex-executor",
   "displayName": "Codex Executor",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Antigravity orchestrator paired with Codex CLI as a guarded, cache-optimized execution engine. Antigravity owns planning, design, copywriting, and verification; Codex executes scoped engineering tasks via MCP with runtime guardrails, persistent workspace cache lanes, and parallel batch dispatch.",
   "logo": "assets/logo.svg",
   "author": {

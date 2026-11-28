@@ -83,7 +83,10 @@ const DANGEROUS_COMMAND_RULES = [
   { name: 'remote_pipe_exec', re: /\b(?:curl|wget|iwr|Invoke-WebRequest|Invoke-RestMethod)\b[^\n]*\|\s*(?:sh|bash|pwsh|powershell|iex|Invoke-Expression)\b/i },
   { name: 'package_publish', re: /\b(?:npm|pnpm|yarn)\s+publish\b/i },
   { name: 'windows_registry_edit', re: /\breg\s+(?:add|delete)\b/i },
-  { name: 'system_destructive_cmd', re: /\b(?:shutdown|restart-computer|format-volume|diskpart)\b/i },
+  {
+    name: 'system_destructive_cmd',
+    re: /(?:^|[;&|\r\n'"]\s*)(?:sudo\s+)?(?:shutdown(?:\.exe)?(?=\s+(?:\/[srhatf]|-[srhtP]|now|\+?\d+)|\s*(?:$|['";&|\r\n]))|(?:restart-computer|stop-computer|format-volume|diskpart(?:\.exe)?)(?=\s|$|['";&|\r\n]))/im,
+  },
 ];
 
 function checkDangerousCommand(command) {
@@ -94,6 +97,21 @@ function checkDangerousCommand(command) {
     }
   }
   return null;
+}
+
+function isTransientTempPath(relPath) {
+  const norm = String(relPath || '').replace(/\\/g, '/');
+  if (!norm) return false;
+  const segments = norm.split('/');
+  const base = segments[segments.length - 1];
+  if (!base) return false;
+  if (segments.some((s) => s === '__pycache__')) return true;
+  if (base.startsWith('~$') || base.startsWith('.~lock.')) return true;
+  if (/^ST_[0-9a-f]+_\d+\.tmp$/i.test(base)) return true;
+  if (/\.(?:tmp|temp|swp|swo|pyc|pyo)$/i.test(base)) return true;
+  const lower = base.toLowerCase();
+  if (lower === '.ds_store' || lower === 'thumbs.db' || lower === 'desktop.ini') return true;
+  return false;
 }
 
 function toTomlPath(p) {
@@ -285,8 +303,9 @@ function captureFsSnapshot(rootDir, maxEntries = 800, maxDepth = 5) {
       } else if (entry.isFile()) {
         const full = path.join(dir, entry.name);
         try {
-          const st = fs.statSync(full);
           const rel = path.relative(rootDir, full).replace(/\\/g, '/');
+          if (isTransientTempPath(rel)) continue;
+          const st = fs.statSync(full);
           snapshot.set(rel, `${st.size}:${Math.trunc(st.mtimeMs)}`);
           count++;
         } catch {}
@@ -685,7 +704,7 @@ export class CodexRunner {
     const recentJobs = this.listJobs(10);
     return {
       ok: Boolean(binary && version),
-      version: '1.0.0',
+      version: '1.0.1',
       codex_binary: binary,
       codex_version: version,
       binary_error: binaryError,
@@ -1254,6 +1273,40 @@ export class CodexRunner {
     return null;
   }
 
+  _collectOverlappingSiblingPaths(job) {
+    const patterns = new Set(job.guardConfig?.siblingAllowedPaths || []);
+    const myStart = job.startedAt || 0;
+    const myEnd = job.finishedAt || Date.now();
+    const myCwdKey = job.cwdKey || normalizeCwdKey(job.cwd);
+
+    for (const other of this.jobs.values()) {
+      if (other.id === job.id) continue;
+      const otherCwd = other.cwd || other.persistedReport?.cwd;
+      if (!otherCwd || normalizeCwdKey(otherCwd) !== myCwdKey) continue;
+
+      const otherStart = other.startedAt ?? 0;
+      const otherEnd = other.done ? (other.finishedAt ?? 0) : Date.now();
+      if (!otherStart || !otherEnd) continue;
+
+      // Include any job overlapping in time (with 1.5s slack for filesystem mtime skew)
+      if (otherStart <= myEnd + 1500 && otherEnd + 1500 >= myStart) {
+        const otherAllowed =
+          other.guardConfig?.allowedPaths ||
+          other.persistedReport?.guard_audit?.allowed_paths ||
+          [];
+        for (const p of otherAllowed) {
+          if (p) patterns.add(p);
+        }
+        for (const ev of other.observedFileEvents || []) {
+          const rel = normalizeRelPath(ev.path, job.cwd);
+          if (rel) patterns.add(rel);
+        }
+      }
+    }
+
+    return [...patterns];
+  }
+
   _auditAndEnforcePostRunScope(job) {
     const gc = job.guardConfig;
     const gs = job.guardState;
@@ -1294,19 +1347,35 @@ export class CodexRunner {
 
     const violations = [];
     const autoReverted = [];
+    const ignoredSiblingPaths = [];
+    const ignoredTransientFiles = [];
     const ownEventPaths = new Set(
       (job.observedFileEvents || []).map((ev) => comparePathStr(normalizeRelPath(ev.path, job.cwd)))
     );
+    const effectiveSiblingPaths = this._collectOverlappingSiblingPaths(job);
 
     for (const [key, item] of [...changedEntries.entries()]) {
-      // Ignore concurrent git/fs deltas owned exclusively by a sibling parallel batch lane
+      const isOwnEvent = ownEventPaths.has(comparePathStr(item.path));
+      const inOwnAllowed =
+        gc.allowedPaths.length > 0 && pathMatchesAny(item.path, gc.allowedPaths, job.cwd);
+
+      // Ignore OS/Office/runtime transient lock & temp files unless explicitly allowed
+      if (!isOwnEvent && !inOwnAllowed && isTransientTempPath(item.path)) {
+        changedEntries.delete(key);
+        ignoredTransientFiles.push(item.path);
+        continue;
+      }
+
+      // Ignore concurrent git/fs deltas owned by an overlapping sibling lane (batch or async exec)
       if (
         item.source !== 'event' &&
-        gc.siblingAllowedPaths?.length > 0 &&
-        !ownEventPaths.has(comparePathStr(item.path)) &&
-        pathMatchesAny(item.path, gc.siblingAllowedPaths, job.cwd)
+        !isOwnEvent &&
+        !inOwnAllowed &&
+        effectiveSiblingPaths.length > 0 &&
+        pathMatchesAny(item.path, effectiveSiblingPaths, job.cwd)
       ) {
         changedEntries.delete(key);
+        ignoredSiblingPaths.push(item.path);
         continue;
       }
 
@@ -1370,6 +1439,8 @@ export class CodexRunner {
 
     gs.scopeViolations = violations;
     gs.autoRevertedFiles = autoReverted;
+    gs.ignoredSiblingPaths = ignoredSiblingPaths;
+    gs.ignoredTransientFiles = ignoredTransientFiles;
     gs.maxFilesExceeded = maxFilesExceeded;
     gs.passed =
       !gs.blockedReason && !gs.loopDetected && violations.length === 0 && !maxFilesExceeded;
@@ -1433,6 +1504,7 @@ export class CodexRunner {
       threadReused: opts.threadReused,
       autoRotatedReason: opts.autoRotatedReason,
       cwd: opts.cwd,
+      cwdKey: normalizeCwdKey(opts.cwd),
       model: opts.model,
       reasoningEffort: opts.reasoningEffort,
       sandbox: opts.sandbox,
@@ -1475,6 +1547,8 @@ export class CodexRunner {
         offendingCommand: null,
         scopeViolations: [],
         autoRevertedFiles: [],
+        ignoredSiblingPaths: [],
+        ignoredTransientFiles: [],
         maxFilesExceeded: false,
         loopDetected: false,
         lastFailedCmd: null,
@@ -1952,6 +2026,8 @@ export class CodexRunner {
         forbidden_paths: job.guardConfig?.forbiddenPaths || [],
         scope_violations: job.guardState?.scopeViolations || [],
         auto_reverted_files: job.guardState?.autoRevertedFiles || [],
+        ignored_sibling_paths: job.guardState?.ignoredSiblingPaths || [],
+        ignored_transient_files: job.guardState?.ignoredTransientFiles || [],
         commands_count: (job.observedCommands || []).length,
         max_commands: job.guardConfig?.maxCommands ?? DEFAULT_MAX_COMMANDS,
         loop_detected: Boolean(job.guardState?.loopDetected),
@@ -1995,4 +2071,4 @@ export class CodexRunner {
   }
 }
 
-export { checkDangerousCommand, pathMatchesAny, patternsOverlap };
+export { checkDangerousCommand, isTransientTempPath, pathMatchesAny, patternsOverlap };
