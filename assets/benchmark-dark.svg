@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" width="1200" height="400" fill="none" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" style="font-variant-numeric: tabular-nums">
+  <rect x=".5" y=".5" width="1199" height="399" rx="15.5" fill="#0B0F17" stroke="#1F2937"/>
+  <text x="25" y="42" font-size="26" font-weight="600" letter-spacing="-.75" fill="#F8FAFC">Reasoning Effort Calibration · gpt-6.3-astra</text>
+  <text x="26" y="68" font-size="15" fill="#94A3B8">5-task suite (DAG scheduler, 4-bug hunt, UI self-check, omni-modal A/V, RGA CRDT + SQL 3VL) · 100% pass across all tiers</text>
+
+  <g fill="#111827" stroke="#1F2937">
+    <rect x="24.5" y="90.5" width="751" height="285" rx="12"/>
+    <rect x="792.5" y="90.5" width="383" height="87" rx="12"/>
+    <rect x="792.5" y="189.5" width="383" height="87" rx="12"/>
+    <rect x="792.5" y="288.5" width="383" height="87" rx="12"/>
+  </g>
+  <g fill="#F8FAFC" font-size="15" font-weight="600">
+    <text x="45" y="117">5-Task Estimated Cost (USD)</text>
+    <text x="755" y="117" text-anchor="end">Avg Wall Time</text>
+  </g>
+  <path d="M45 130.5H755 M45 333.5H755" stroke="#2B384D"/>
+  <rect x="34" y="167" width="732" height="30" rx="6" fill="#34D399" opacity=".07"/>
+  <path d="M211.38 189V327" stroke="#34D399" stroke-dasharray="3 4" stroke-opacity=".65"/>
+  <g fill="#819DC4">
+    <rect x="121.5" y="143" width="63.84" height="14" rx="3"/>
+    <rect x="121.5" y="175" width="89.88" height="14" rx="3" fill="#34D399"/>
+    <rect x="121.5" y="207" width="173.04" height="14" rx="3"/>
+    <rect x="121.5" y="239" width="268.8" height="14" rx="3"/>
+    <rect x="121.5" y="271" width="378" height="14" rx="3"/>
+    <rect x="121.5" y="303" width="462" height="14" rx="3"/>
+  </g>
+  <g font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="15" text-rendering="geometricPrecision">
+    <g fill="#E2E8F0">
+      <text x="45" y="155">low</text>
+      <text x="45" y="187" fill="#34D399" font-weight="600">medium</text>
+      <text x="45" y="219">high</text>
+      <text x="45" y="251">xhigh</text>
+      <text x="45" y="283">max</text>
+      <text x="45" y="315">ultra</text>
+    </g>
+    <g fill="#F8FAFC" font-weight="600">
+      <text x="197.34" y="155">$0.76</text>
+      <text x="223.38" y="187" fill="#34D399">$1.07</text>
+      <text x="306.54" y="219">$2.06</text>
+      <text x="402.3" y="251">$3.20</text>
+      <text x="511.5" y="283">$4.50</text>
+      <text x="595.5" y="315">$5.50</text>
+    </g>
+    <g fill="#B5C3D6" text-anchor="end">
+      <text x="755" y="155">73s avg</text>
+      <text x="755" y="187" fill="#34D399" font-weight="600">95s avg</text>
+      <text x="755" y="219">183s avg</text>
+      <text x="755" y="251">300s+ avg</text>
+      <text x="755" y="283">340s avg</text>
+      <text x="755" y="315">410s avg</text>
+    </g>
+    <rect x="278.5" y="171.5" width="160" height="21" rx="10.5" fill="#34D399" fill-opacity=".11" stroke="#34D399" stroke-opacity=".43"/>
+    <text x="358.5" y="186" fill="#34D399" font-size="11.5" font-weight="600" letter-spacing=".65" text-anchor="middle">DEFAULT · SWEET SPOT</text>
+  </g>
+  <g stroke="#94A3B8" stroke-width="1.4" stroke-linecap="round">
+    <circle cx="52.5" cy="354.5" r="7"/>
+    <path d="M52.5 354v4m0-7v.25"/>
+  </g>
+  <text x="69" y="359" fill="#94A3B8" font-size="13.5">Standard speed tier · 272K pricing window · medium cuts cost ~76% vs max with identical accuracy</text>
+
+  <path d="M940.5 113v42m0 57v42m0 57v42" stroke="#2B384D"/>
+  <g font-size="26" font-weight="600" letter-spacing="-.8" text-anchor="middle">
+    <text x="866.5" y="143" fill="#38BDF8">2.5k–3.5k</text>
+    <text x="866.5" y="242" fill="#C4B5FD">94%–98%</text>
+    <text x="866.5" y="341" fill="#34D399">10 / 10</text>
+  </g>
+  <g font-size="15.5" font-weight="600" fill="#F8FAFC">
+    <text x="959" y="131">Cold Prefix Tokens</text>
+    <text x="959" y="230">Warm Cache Hit Rate</text>
+    <text x="959" y="329">Omni-Modal Accuracy</text>
+  </g>
+  <g font-size="13.5" fill="#94A3B8">
+    <text x="959" y="152">Lean flags + web_search off</text>
+    <text x="959" y="251">exec · app-server · codex_fork</text>
+    <text x="959" y="350">Image + WAV + Video · 41s</text>
+  </g>
+</svg>

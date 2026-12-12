@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { CodexRunner } from './codex-runner.mjs';
+import { CodexRunner, PLUGIN_VERSION } from './codex-runner.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -33,11 +33,52 @@ const runner = new CodexRunner({
   dataDir: DATA_DIR,
 });
 
+const PROFILE_ENUM = ['fast', 'worker', 'balanced', 'logic', 'default', 'heavy', 'deep', 'xhigh', 'max', 'ultra'];
+const EFFORT_ENUM = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const SANDBOX_ENUM = ['workspace-write', 'danger-full-access', 'read-only'];
+const WEB_SEARCH_ENUM = ['disabled', 'cached', 'indexed', 'live'];
+const IMAGE_DETAIL_ENUM = ['auto', 'low', 'high', 'original'];
+const VERBOSITY_ENUM = ['low', 'medium', 'high'];
+
+const MULTIMODAL_PROPS = {
+  images: {
+    type: 'array',
+    items: { type: 'string' },
+    description: 'Local image file paths attached directly to the prompt (PNG/JPEG/WebP/GIF).',
+  },
+  image_detail: {
+    type: 'string',
+    enum: IMAGE_DETAIL_ENUM,
+    default: 'auto',
+    description:
+      'Vision detail level for attached images ("auto", "low", "high", or lossless "original"). Non-auto values automatically use the multimodal app-server transport.',
+  },
+  audios: {
+    type: 'array',
+    items: { type: 'string' },
+    description:
+      'Local audio file paths (.wav/.mp3 native; .m4a/.ogg/.flac/.aac/.opus/.webm auto-transcoded via ffmpeg) passed natively via localAudio on gpt-6.3-astra.',
+  },
+  videos: {
+    type: 'array',
+    items: { type: 'string' },
+    description:
+      'Local video file paths (.mp4/.mov/.webm/.mkv/.avi). Extracts evenly spaced timestamped keyframes + audio track via ffmpeg and feeds both natively to gpt-6.3-astra.',
+  },
+  video_max_frames: {
+    type: 'integer',
+    minimum: 1,
+    maximum: 16,
+    default: 8,
+    description: 'Maximum evenly spaced keyframes extracted per attached video (default 8).',
+  },
+};
+
 const TOOLS = [
   {
     name: 'codex_exec',
     description:
-      'Execute a scoped, guarded coding or shell Work Order on Codex CLI (default model="gpt-6.2-sol", reasoning_effort="max"). Enforces real-time destructive command blocking, file-scope whitelist/blacklist verification (allowed_paths/forbidden_paths with auto-revert), spin-loop circuit breaking, lean prefix stripping, persistent workspace cache lanes, and 2-field {"ok","err"} JSON ACK.',
+      'Execute a scoped, guarded engineering, visual/UI, or multimodal Work Order on Codex CLI (default model="gpt-6.3-astra", reasoning_effort="medium"). Enforces real-time destructive command blocking, file-scope whitelist/blacklist verification (allowed_paths/forbidden_paths with auto-revert), spin-loop breaking, native apply_patch + view_image, native audio/video/original-image multimodal input, opt-in web_search & 1M long_context, persistent workspace cache lanes, and 2-field {"ok","err"} JSON ACK.',
     inputSchema: {
       type: 'object',
       required: ['task', 'cwd'],
@@ -45,7 +86,7 @@ const TOOLS = [
         task: {
           type: 'string',
           description:
-            'Imperative Work Order specifying exact objective, target files, specifications, constraints, and verification commands.',
+            'Imperative Work Order specifying exact objective, target files, specifications (including exact UI copy when building interfaces), constraints, and verification commands.',
         },
         cwd: {
           type: 'string',
@@ -55,12 +96,13 @@ const TOOLS = [
           type: 'array',
           items: { type: 'string' },
           description:
-            'Strict file or directory whitelist relative to cwd (supports prefixes like "src/" and globs like "tests/*.test.ts"). Any mutation outside allowed_paths triggers a guard violation and optional auto-revert.',
+            'Strict file or directory write whitelist relative to cwd (supports prefixes like "src/" and globs like "tests/*.test.ts"). Any mutation outside allowed_paths triggers a guard violation and optional auto-revert.',
         },
         forbidden_paths: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Blacklist of relative files, directories, or globs Codex must never modify.',
+          description:
+            'Read-only / no-write list of relative files, directories, or globs. Codex may read these files as inputs, but must never modify or delete them.',
         },
         strict_guard: {
           type: 'boolean',
@@ -87,8 +129,9 @@ const TOOLS = [
           type: 'integer',
           minimum: 1,
           maximum: 500,
-          default: 80,
-          description: 'Maximum shell commands allowed in a single work order before terminating.',
+          default: 120,
+          description:
+            'Soft shell command budget per work order (default 120). Reaching the budget stops cleanly with status="budget_reached" while preserving the hot cache lane for continuation.',
         },
         max_files_changed: {
           type: 'integer',
@@ -98,24 +141,44 @@ const TOOLS = [
         },
         profile: {
           type: 'string',
-          enum: ['max', 'heavy', 'logic', 'worker', 'fast'],
-          default: 'max',
+          enum: PROFILE_ENUM,
+          default: 'balanced',
           description:
-            'Reasoning effort preset: max=max (default), heavy=high, logic=medium, worker/fast=low.',
+            'Reasoning effort preset: balanced/logic=medium (default), fast/worker=low, heavy/deep=high, xhigh=xhigh, max=max, ultra=ultra.',
         },
         reasoning_effort: {
           type: 'string',
-          enum: ['low', 'medium', 'high', 'xhigh', 'max'],
-          description: 'Explicit reasoning_effort override (defaults to "max").',
+          enum: EFFORT_ENUM,
+          description: 'Explicit reasoning_effort override (defaults to "medium" on gpt-6.3-astra).',
         },
         model: {
           type: 'string',
-          default: 'gpt-6.2-sol',
-          description: 'Codex model slug. Defaults to "gpt-6.2-sol".',
+          default: 'gpt-6.3-astra',
+          description: 'Codex model slug. Defaults to "gpt-6.3-astra".',
+        },
+        web_search: {
+          type: 'string',
+          enum: WEB_SEARCH_ENUM,
+          default: 'disabled',
+          description:
+            'Native web_search mode: "disabled" (default, cuts cold input tokens ~50%), "cached", "indexed", or "live".',
+        },
+        long_context: {
+          type: 'boolean',
+          default: false,
+          description:
+            'Opt-in 1.05M context window (auto-compact at 900k). Keep false (default, 272k window) unless needed to avoid tiered >272k long-context pricing.',
+        },
+        model_verbosity: {
+          type: 'string',
+          enum: VERBOSITY_ENUM,
+          default: 'low',
+          description: 'Model output verbosity ("low" default for minimal token overhead).',
         },
         service_tier: {
           type: 'string',
-          description: 'Optional explicit Codex service_tier override.',
+          description:
+            'Optional explicit Codex service_tier override. Omit for standard speed (recommended on gpt-6.3-astra).',
         },
         lane: {
           type: 'string',
@@ -126,7 +189,7 @@ const TOOLS = [
           type: 'string',
           enum: ['auto', 'fresh'],
           default: 'auto',
-          description: '"auto" (default) reuses the warm thread for (cwd, lane, model, effort, sandbox); "fresh" starts a new thread.',
+          description: '"auto" (default) reuses the warm thread for identical prefix settings; "fresh" starts a new thread.',
         },
         fresh_session: {
           type: 'boolean',
@@ -135,17 +198,14 @@ const TOOLS = [
         },
         sandbox: {
           type: 'string',
-          enum: ['workspace-write', 'danger-full-access', 'read-only'],
+          enum: SANDBOX_ENUM,
           default: 'workspace-write',
         },
         writable_dirs: {
           type: 'array',
           items: { type: 'string' },
         },
-        images: {
-          type: 'array',
-          items: { type: 'string' },
-        },
+        ...MULTIMODAL_PROPS,
         timeout_sec: {
           type: 'integer',
           minimum: 15,
@@ -159,12 +219,23 @@ const TOOLS = [
         auto_rotate_tokens: {
           type: 'integer',
           minimum: 32000,
-          maximum: 235000,
-          default: 175000,
+          maximum: 950000,
+          default: 185000,
         },
         lean_mode: {
           type: 'boolean',
           default: true,
+        },
+        enable_image_generation: {
+          type: 'boolean',
+          default: false,
+          description: 'Opt-in Codex image_generation tool when supported by the active provider (default false).',
+        },
+        enrich_model_catalog: {
+          type: 'boolean',
+          default: true,
+          description:
+            'Automatically use a runtime-enriched catalog overlay unlocking apply_patch, unified_exec, parallel tool calls, image_detail="original", and audio modality without modifying ~/.codex (default true).',
         },
         use_silent_worker_prompt: {
           type: 'boolean',
@@ -180,7 +251,7 @@ const TOOLS = [
   {
     name: 'codex_batch_exec',
     description:
-      'Execute up to 6 independent Codex work orders in parallel on separate cache lanes. Enforces strictly disjoint allowed_paths for write tasks sharing a workspace, isolates concurrent sibling edits in Git, runs all runtime guardrails on each worker, and returns consolidated ground-truth reports.',
+      'Execute up to 6 independent Codex work orders in parallel on separate cache lanes. Enforces strictly disjoint allowed_paths for write tasks sharing a workspace, isolates concurrent sibling edits in Git/filesystem snapshots, runs all runtime guardrails on each worker, and returns consolidated ground-truth reports.',
     inputSchema: {
       type: 'object',
       required: ['tasks'],
@@ -196,39 +267,18 @@ const TOOLS = [
           default: 3,
           description: 'Maximum concurrent Codex workers (1-4, default 3).',
         },
-        profile: {
-          type: 'string',
-          enum: ['max', 'heavy', 'logic', 'worker', 'fast'],
-          default: 'max',
-        },
-        reasoning_effort: {
-          type: 'string',
-          enum: ['low', 'medium', 'high', 'xhigh', 'max'],
-        },
-        sandbox: {
-          type: 'string',
-          enum: ['workspace-write', 'danger-full-access', 'read-only'],
-          default: 'workspace-write',
-        },
-        strict_guard: {
-          type: 'boolean',
-          default: true,
-        },
-        auto_revert_violations: {
-          type: 'boolean',
-          default: true,
-        },
-        session_mode: {
-          type: 'string',
-          enum: ['auto', 'fresh'],
-          default: 'auto',
-        },
-        timeout_sec: {
-          type: 'integer',
-          minimum: 15,
-          maximum: 3600,
-          default: 900,
-        },
+        model: { type: 'string', default: 'gpt-6.3-astra' },
+        profile: { type: 'string', enum: PROFILE_ENUM, default: 'balanced' },
+        reasoning_effort: { type: 'string', enum: EFFORT_ENUM },
+        sandbox: { type: 'string', enum: SANDBOX_ENUM, default: 'workspace-write' },
+        web_search: { type: 'string', enum: WEB_SEARCH_ENUM, default: 'disabled' },
+        long_context: { type: 'boolean', default: false },
+        image_detail: { type: 'string', enum: IMAGE_DETAIL_ENUM, default: 'auto' },
+        video_max_frames: { type: 'integer', minimum: 1, maximum: 16, default: 8 },
+        strict_guard: { type: 'boolean', default: true },
+        auto_revert_violations: { type: 'boolean', default: true },
+        session_mode: { type: 'string', enum: ['auto', 'fresh'], default: 'auto' },
+        timeout_sec: { type: 'integer', minimum: 15, maximum: 3600, default: 900 },
         tasks: {
           type: 'array',
           minItems: 1,
@@ -246,13 +296,14 @@ const TOOLS = [
                 items: { type: 'string' },
                 description: 'Required disjoint whitelist when multiple write tasks share one cwd.',
               },
-              forbidden_paths: {
-                type: 'array',
-                items: { type: 'string' },
-              },
-              profile: { type: 'string', enum: ['max', 'heavy', 'logic', 'worker', 'fast'] },
-              reasoning_effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'] },
-              sandbox: { type: 'string', enum: ['workspace-write', 'danger-full-access', 'read-only'] },
+              forbidden_paths: { type: 'array', items: { type: 'string' } },
+              model: { type: 'string' },
+              profile: { type: 'string', enum: PROFILE_ENUM },
+              reasoning_effort: { type: 'string', enum: EFFORT_ENUM },
+              sandbox: { type: 'string', enum: SANDBOX_ENUM },
+              web_search: { type: 'string', enum: WEB_SEARCH_ENUM },
+              long_context: { type: 'boolean' },
+              ...MULTIMODAL_PROPS,
               timeout_sec: { type: 'integer', minimum: 15, maximum: 3600 },
               max_commands: { type: 'integer', minimum: 1, maximum: 500 },
               max_files_changed: { type: 'integer', minimum: 1, maximum: 500 },
@@ -265,7 +316,7 @@ const TOOLS = [
   {
     name: 'codex_resume',
     description:
-      'Send a guarded follow-up or fix directive to an existing thread_id while preserving cache-identical flags and runtime guardrails.',
+      'Send a guarded follow-up or fix directive to an existing thread_id while preserving cache-identical flags, multimodal support, and runtime guardrails.',
     inputSchema: {
       type: 'object',
       required: ['thread_id', 'instruction'],
@@ -279,16 +330,72 @@ const TOOLS = [
         allow_destructive: { type: 'boolean', default: false },
         auto_revert_violations: { type: 'boolean' },
         kill_on_scope_violation: { type: 'boolean' },
-        max_commands: { type: 'integer', minimum: 1, maximum: 500, default: 80 },
+        max_commands: { type: 'integer', minimum: 1, maximum: 500, default: 120 },
         max_files_changed: { type: 'integer', minimum: 1, maximum: 500 },
-        profile: { type: 'string', enum: ['max', 'heavy', 'logic', 'worker', 'fast'] },
-        reasoning_effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'] },
-        model: { type: 'string', default: 'gpt-6.2-sol' },
-        sandbox: { type: 'string', enum: ['workspace-write', 'danger-full-access', 'read-only'] },
-        images: { type: 'array', items: { type: 'string' } },
+        profile: { type: 'string', enum: PROFILE_ENUM },
+        reasoning_effort: { type: 'string', enum: EFFORT_ENUM },
+        model: { type: 'string', default: 'gpt-6.3-astra' },
+        sandbox: { type: 'string', enum: SANDBOX_ENUM },
+        web_search: { type: 'string', enum: WEB_SEARCH_ENUM },
+        long_context: { type: 'boolean' },
+        model_verbosity: { type: 'string', enum: VERBOSITY_ENUM },
+        ...MULTIMODAL_PROPS,
         timeout_sec: { type: 'integer', minimum: 15, maximum: 3600, default: 900 },
         async: { type: 'boolean', default: false },
         lean_mode: { type: 'boolean', default: true },
+        enable_image_generation: { type: 'boolean', default: false },
+        enrich_model_catalog: { type: 'boolean', default: true },
+        use_silent_worker_prompt: { type: 'boolean', default: true },
+        enforce_structured_output: { type: 'boolean', default: true },
+      },
+    },
+  },
+  {
+    name: 'codex_fork',
+    description:
+      'Fork an existing warm thread (by thread_id or source_lane in cwd) into a new independent thread carrying the same warm KV cache prefix without mutating the source lane. Ideal for speculative branches, parallel reviews, or read-only audits off an active lane.',
+    inputSchema: {
+      type: 'object',
+      required: ['task'],
+      properties: {
+        thread_id: {
+          type: 'string',
+          description: 'Existing Codex thread_id to fork from. Optional if source_lane + cwd are provided.',
+        },
+        source_lane: {
+          type: 'string',
+          description: 'Existing warm cache lane name in cwd to fork from when thread_id is omitted.',
+        },
+        target_lane: {
+          type: 'string',
+          description: 'Optional new cache lane name to store the forked thread under for future reuse.',
+        },
+        task: {
+          type: 'string',
+          description: 'Imperative Work Order to execute on the newly forked thread.',
+        },
+        cwd: { type: 'string', description: 'Target workspace directory (inherited from source thread/lane if omitted).' },
+        allowed_paths: { type: 'array', items: { type: 'string' } },
+        forbidden_paths: { type: 'array', items: { type: 'string' } },
+        strict_guard: { type: 'boolean', default: true },
+        allow_destructive: { type: 'boolean', default: false },
+        auto_revert_violations: { type: 'boolean' },
+        kill_on_scope_violation: { type: 'boolean' },
+        max_commands: { type: 'integer', minimum: 1, maximum: 500, default: 120 },
+        max_files_changed: { type: 'integer', minimum: 1, maximum: 500 },
+        profile: { type: 'string', enum: PROFILE_ENUM },
+        reasoning_effort: { type: 'string', enum: EFFORT_ENUM },
+        model: { type: 'string' },
+        sandbox: { type: 'string', enum: SANDBOX_ENUM },
+        web_search: { type: 'string', enum: WEB_SEARCH_ENUM },
+        long_context: { type: 'boolean' },
+        model_verbosity: { type: 'string', enum: VERBOSITY_ENUM },
+        ...MULTIMODAL_PROPS,
+        timeout_sec: { type: 'integer', minimum: 15, maximum: 3600, default: 900 },
+        async: { type: 'boolean', default: false },
+        lean_mode: { type: 'boolean', default: true },
+        enable_image_generation: { type: 'boolean', default: false },
+        enrich_model_catalog: { type: 'boolean', default: true },
         use_silent_worker_prompt: { type: 'boolean', default: true },
         enforce_structured_output: { type: 'boolean', default: true },
       },
@@ -297,7 +404,7 @@ const TOOLS = [
   {
     name: 'codex_job_status',
     description:
-      'Inspect live progress (active command, commands executed) or final ground-truth report, guard_audit, and cache_metrics for a job. Omit job_id to list recent jobs. Supports wait_sec (0-60).',
+      'Inspect live progress (active command, commands executed) or final ground-truth report, guard_audit, observed_evidence (files, commands, images_viewed, web_searches), and cache_metrics for a job. Omit job_id to list recent jobs. Supports wait_sec (0-60).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -329,13 +436,25 @@ const TOOLS = [
         cwd: { type: 'string' },
         lane: { type: 'string' },
         max_idle_minutes: { type: 'integer', minimum: 1, maximum: 1440 },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 50,
+          default: 15,
+          description: 'Maximum lanes to return for action="status" (default 15).',
+        },
+        include_expired: {
+          type: 'boolean',
+          default: false,
+          description: 'When true, include retained lanes past lane_idle_minutes in status output.',
+        },
       },
     },
   },
   {
     name: 'codex_health',
     description:
-      'Verify Codex binary discovery, CLI version, model catalog readiness, runtime guardrail defaults, active cache lanes, and recent jobs.',
+      'Verify Codex binary discovery, CLI version, enriched model catalog readiness, multimodal capabilities (ffmpeg/ffprobe, audio, video, image_detail), guardrail defaults, active cache lanes, and recent jobs.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -374,6 +493,8 @@ function findThreadMeta(threadId) {
         model: lane.model,
         reasoning_effort: lane.reasoning_effort,
         sandbox: lane.sandbox,
+        web_search: lane.web_search,
+        long_context: lane.long_context,
       };
     }
   }
@@ -385,6 +506,8 @@ function findThreadMeta(threadId) {
         model: job.model || job.persistedReport?.model,
         reasoning_effort: job.reasoningEffort || job.persistedReport?.reasoning_effort,
         sandbox: job.sandbox || job.persistedReport?.sandbox,
+        web_search: job.webSearch || job.persistedReport?.cache_metrics?.web_search,
+        long_context: job.longContext ?? job.persistedReport?.cache_metrics?.long_context,
       };
     }
   }
@@ -413,6 +536,8 @@ async function handleToolCall(params) {
         cwd: args.cwd || null,
         lane: args.lane || null,
         max_idle_minutes: args.max_idle_minutes,
+        limit: args.limit,
+        include_expired: Boolean(args.include_expired),
       });
       break;
     }
@@ -424,18 +549,27 @@ async function handleToolCall(params) {
       output = await runner.runTask(
         {
           mode: 'exec',
-          task: args.task,
+          task: args.task ?? args.instruction ?? args.prompt,
           cwd: args.cwd,
           model: args.model,
           profile: args.profile,
           reasoning_effort: args.reasoning_effort,
           service_tier: args.service_tier,
+          web_search: args.web_search,
+          long_context: args.long_context,
+          model_verbosity: args.model_verbosity,
+          enable_image_generation: args.enable_image_generation,
+          enrich_model_catalog: args.enrich_model_catalog,
           lane: args.lane,
           session_mode: args.session_mode,
           fresh_session: args.fresh_session,
           sandbox: args.sandbox,
           writable_dirs: args.writable_dirs,
           images: args.images,
+          image_detail: args.image_detail,
+          audios: args.audios,
+          videos: args.videos,
+          video_max_frames: args.video_max_frames,
           timeout_sec: args.timeout_sec,
           async: args.async,
           auto_rotate_tokens: args.auto_rotate_tokens,
@@ -461,14 +595,78 @@ async function handleToolCall(params) {
         {
           mode: 'resume',
           thread_id: args.thread_id,
-          task: args.instruction,
+          task: args.instruction ?? args.task ?? args.prompt,
           cwd: args.cwd || meta?.cwd || process.cwd(),
           model: args.model || meta?.model,
           profile: args.profile,
           reasoning_effort:
             args.reasoning_effort || (args.profile ? undefined : meta?.reasoning_effort),
           sandbox: args.sandbox || meta?.sandbox || 'workspace-write',
+          web_search: args.web_search || meta?.web_search,
+          long_context: args.long_context ?? meta?.long_context,
+          model_verbosity: args.model_verbosity,
+          enable_image_generation: args.enable_image_generation,
+          enrich_model_catalog: args.enrich_model_catalog,
           images: args.images,
+          image_detail: args.image_detail,
+          audios: args.audios,
+          videos: args.videos,
+          video_max_frames: args.video_max_frames,
+          timeout_sec: args.timeout_sec,
+          async: args.async,
+          lean_mode: args.lean_mode,
+          use_silent_worker_prompt: args.use_silent_worker_prompt,
+          enforce_structured_output: args.enforce_structured_output,
+          strict_guard: args.strict_guard,
+          allow_destructive: args.allow_destructive,
+          allowed_paths: args.allowed_paths,
+          forbidden_paths: args.forbidden_paths,
+          auto_revert_violations: args.auto_revert_violations,
+          kill_on_scope_violation: args.kill_on_scope_violation,
+          max_commands: args.max_commands,
+          max_files_changed: args.max_files_changed,
+        },
+        progressCb
+      );
+      break;
+    }
+    case 'codex_fork': {
+      let sourceThreadId = args.thread_id || null;
+      let laneRec = null;
+      if (!sourceThreadId && args.source_lane) {
+        if (!args.cwd) {
+          throw new Error('cwd is required when forking by source_lane.');
+        }
+        laneRec = runner.findLaneRecord(args.cwd, args.source_lane);
+        if (!laneRec?.thread_id) {
+          throw new Error(`No warm cached thread found for source_lane "${args.source_lane}" in ${args.cwd}.`);
+        }
+        sourceThreadId = laneRec.thread_id;
+      }
+      const meta = sourceThreadId ? findThreadMeta(sourceThreadId) || laneRec : null;
+      output = await runner.runTask(
+        {
+          mode: 'fork',
+          thread_id: sourceThreadId,
+          target_lane: args.target_lane || null,
+          lane: args.target_lane || 'fork',
+          task: args.task ?? args.instruction ?? args.prompt,
+          cwd: args.cwd || meta?.cwd || process.cwd(),
+          model: args.model || meta?.model,
+          profile: args.profile,
+          reasoning_effort:
+            args.reasoning_effort || (args.profile ? undefined : meta?.reasoning_effort),
+          sandbox: args.sandbox || meta?.sandbox || 'workspace-write',
+          web_search: args.web_search || meta?.web_search,
+          long_context: args.long_context ?? meta?.long_context,
+          model_verbosity: args.model_verbosity,
+          enable_image_generation: args.enable_image_generation,
+          enrich_model_catalog: args.enrich_model_catalog,
+          images: args.images,
+          image_detail: args.image_detail,
+          audios: args.audios,
+          videos: args.videos,
+          video_max_frames: args.video_max_frames,
           timeout_sec: args.timeout_sec,
           async: args.async,
           lean_mode: args.lean_mode,
@@ -509,6 +707,7 @@ async function handleToolCall(params) {
       (output.status === 'failed' ||
         output.status === 'timed_out' ||
         output.status === 'guard_blocked' ||
+        output.status === 'budget_reached' ||
         output.ok === false ||
         output.guard_audit?.passed === false)
   );
@@ -540,10 +739,10 @@ async function handleRequest(msg) {
           },
           serverInfo: {
             name: 'codex-worker',
-            version: '1.0.1',
+            version: PLUGIN_VERSION,
           },
           instructions:
-            'Guarded Codex CLI execution worker (default gpt-6.2-sol, reasoning_effort=max). Provide allowed_paths/forbidden_paths on write orders, audit guard_audit and observed_evidence, reuse workspace cache lanes, and use codex_batch_exec for disjoint parallel tasks.',
+            'Guarded Codex CLI execution worker (default gpt-6.3-astra, reasoning_effort=medium). Supports engineering, UI/visual craft with view_image self-inspection, native multimodal inputs (images/audios/videos), cache-preserving codex_fork, opt-in web_search and 1M long_context. Keep all user-facing prose and copywriting in Antigravity, provide allowed_paths/forbidden_paths on write orders, and audit guard_audit and observed_evidence.',
         });
         return;
       }

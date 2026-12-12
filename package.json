@@ -1,15 +1,16 @@
 {
   "name": "codex-executor",
-  "version": "1.0.1",
-  "description": "Antigravity plugin that pairs Antigravity orchestration with Codex CLI execution under strict runtime guardrails and persistent workspace cache lanes.",
+  "version": "2.0.0",
+  "description": "Antigravity orchestrator plugin for guarded, multimodal, cache-optimized Codex CLI execution (gpt-6.3-astra) over MCP.",
   "type": "module",
+  "private": true,
+  "license": "MIT",
   "author": "WSDyi",
-  "homepage": "https://github.com/WSDyi/codex-executor#readme",
+  "homepage": "https://github.com/WSDyi/codex-executor",
   "repository": {
     "type": "git",
     "url": "https://github.com/WSDyi/codex-executor.git"
   },
-  "license": "MIT",
   "engines": {
     "node": ">=18.0.0"
   },
@@ -21,6 +22,8 @@
     "antigravity",
     "antigravity-plugin",
     "codex",
+    "gpt-6.3-astra",
+    "multimodal",
     "mcp",
     "orchestrator"
   ]

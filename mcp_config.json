@@ -7,11 +7,15 @@
         "--data-dir=${PLUGIN_DATA}"
       ],
       "env": {
-        "CODEX_DEFAULT_MODEL": "gpt-6.2-sol",
-        "CODEX_DEFAULT_REASONING_EFFORT": "max",
-        "CODEX_AUTO_ROTATE_TOKENS": "175000",
+        "CODEX_DEFAULT_MODEL": "gpt-6.3-astra",
+        "CODEX_DEFAULT_REASONING_EFFORT": "medium",
+        "CODEX_DEFAULT_WEB_SEARCH": "disabled",
+        "CODEX_DEFAULT_VERBOSITY": "low",
+        "CODEX_AUTO_ROTATE_TOKENS": "185000",
         "CODEX_LANE_IDLE_MINUTES": "45",
-        "CODEX_DEFAULT_MAX_COMMANDS": "80"
+        "CODEX_LANE_RETENTION_HOURS": "24",
+        "CODEX_MAX_STORED_JOBS": "200",
+        "CODEX_DEFAULT_MAX_COMMANDS": "120"
       }
     }
   }

@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 460" width="1200" height="460" fill="none" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <defs>
+    <pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="8" cy="8" r="0.9" fill="#475569" opacity=".14"/>
+    </pattern>
+  </defs>
+  <rect width="1200" height="460" rx="16" fill="#F8FAFC"/>
+  <rect x=".5" y=".5" width="1199" height="459" rx="15.5" fill="url(#grid)" stroke="#E2E8F0"/>
+
+  <g font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-weight="600">
+    <path d="M29 24l10-5 10 5-10 5z M29 28l10 5 10-5 M29 32l10 5 10-5" stroke="#0284C7" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+    <text x="61" y="33" fill="#0F172A" font-size="13" letter-spacing="1.5">SYSTEM ARCHITECTURE</text>
+    <path d="M261 28.5H907" stroke="#E2E8F0"/>
+    <text x="1172" y="33" fill="#475569" font-size="12" letter-spacing="1.2" text-anchor="end">CONTROL PLANE / EXECUTION PLANE</text>
+  </g>
+
+  <rect x="28.5" y="52.5" width="1143" height="84" rx="12" fill="#FFFFFF" stroke="#0284C7" stroke-opacity=".38"/>
+  <g stroke="#0284C7">
+    <g stroke-width="2" stroke-linejoin="round">
+      <path d="M66 86v7m-14 10v-6a4 4 0 0 1 4-4h20a4 4 0 0 1 4 4v6m-14-10v10"/>
+      <rect x="61" y="76" width="10" height="10" rx="3"/>
+      <circle cx="52" cy="107" r="4"/>
+      <circle cx="66" cy="107" r="4"/>
+      <circle cx="80" cy="107" r="4"/>
+    </g>
+    <rect x="104" y="69" width="112" height="21" rx="5" fill="#0284C7" fill-opacity=".09" stroke-opacity=".25"/>
+  </g>
+  <text x="160" y="83.5" text-anchor="middle" fill="#0369A1" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600" letter-spacing=".9">ORCHESTRATOR</text>
+  <text x="104" y="115" fill="#0F172A" font-size="20" font-weight="600" letter-spacing="-.45">Antigravity</text>
+  <path d="M350.5 70v49" stroke="#DBE3EC"/>
+  <g fill="#F8FAFC" stroke="#DBE3EC">
+    <rect x="374.5" y="77.5" width="190" height="34" rx="7"/>
+    <rect x="574.5" y="77.5" width="193" height="34" rx="7"/>
+    <rect x="777.5" y="77.5" width="175" height="34" rx="7"/>
+    <rect x="962.5" y="77.5" width="185" height="34" rx="7"/>
+  </g>
+  <g fill="#1E293B" text-anchor="middle" font-size="14" font-weight="500">
+    <text x="469.5" y="99.5">Planning &amp; Architecture</text>
+    <text x="671" y="99.5">All Copywriting &amp; Prose</text>
+    <text x="865" y="99.5">Work-Order Scoping</text>
+    <text x="1055" y="99.5">Diff &amp; Visual Sign-Off</text>
+  </g>
+
+  <g stroke="#0284C7">
+    <path d="M175.5 137v46m849-46v46"/>
+    <g fill="#F8FAFC" stroke-width="1.5">
+      <circle cx="175.5" cy="137" r="3"/>
+      <circle cx="1024.5" cy="137" r="3"/>
+    </g>
+    <path d="M171.5 180l4 7 4-7z M1020.5 180l4 7 4-7z" fill="#0284C7" stroke-linejoin="round"/>
+  </g>
+  <rect x="400" y="151" width="400" height="23" fill="#F8FAFC"/>
+  <text x="600" y="167" fill="#475569" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13.5">MCP · Stdio JSON-RPC 2.0 · codex-worker (8 tools)</text>
+
+  <rect x="28.5" y="188.5" width="1143" height="108" rx="12" fill="#F1F5F9" stroke="#DBE3EC"/>
+  <g fill="#FFFFFF" stroke="#E2E8F0">
+    <rect x="38.5" y="198.5" width="274" height="88" rx="8"/>
+    <rect x="321.5" y="198.5" width="274" height="88" rx="8"/>
+    <rect x="604.5" y="198.5" width="274" height="88" rx="8"/>
+    <rect x="887.5" y="198.5" width="274" height="88" rx="8"/>
+  </g>
+  <circle cx="61" cy="220.5" r="4" fill="#0891B2"/>
+  <circle cx="344" cy="220.5" r="4" fill="#7C3AED"/>
+  <circle cx="627" cy="220.5" r="4" fill="#059669"/>
+  <circle cx="910" cy="220.5" r="4" fill="#0284C7"/>
+  <g fill="#0F172A" font-size="16" font-weight="600" letter-spacing="-.2">
+    <text x="75" y="226">Dual Transport</text>
+    <text x="358" y="226">Multimodal Pipeline</text>
+    <text x="641" y="226">Runtime Guardrails</text>
+    <text x="924" y="226">Cache &amp; Parallelism</text>
+  </g>
+  <g fill="#475569" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13.5">
+    <text x="57" y="249">codex exec · resume · fork</text>
+    <text x="57" y="269">app-server · seamless lanes</text>
+    <text x="340" y="249">localImage (original)</text>
+    <text x="340" y="269">localAudio · ffmpeg video</text>
+    <text x="623" y="249">Command Watchdog</text>
+    <text x="623" y="269">Scope Cage · Auto-Revert</text>
+    <text x="906" y="249">lanes.json · 95%+ hit</text>
+    <text x="906" y="269">codex_fork · batch_exec</text>
+  </g>
+
+  <g stroke="#7C3AED">
+    <path d="M175.5 297v46m849-46v46"/>
+    <g fill="#F8FAFC" stroke-width="1.5">
+      <circle cx="175.5" cy="297" r="3"/>
+      <circle cx="1024.5" cy="297" r="3"/>
+    </g>
+    <path d="M171.5 340l4 7 4-7z M1020.5 340l4 7 4-7z" fill="#7C3AED" stroke-linejoin="round"/>
+  </g>
+  <rect x="256" y="311" width="688" height="23" fill="#F8FAFC"/>
+  <text x="600" y="327" fill="#475569" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13.5">Lean Prefix (~2.5k-3.5k tok) · Enriched Catalog Overlay · 2-Field {"ok","err"} ACK</text>
+
+  <rect x="28.5" y="348.5" width="1143" height="84" rx="12" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity=".38"/>
+  <g stroke="#7C3AED">
+    <g stroke-width="2" stroke-linejoin="round" stroke-linecap="round">
+      <rect x="48" y="375" width="36" height="30" rx="6"/>
+      <path d="M56 384l6 6-6 6m11 0h9"/>
+    </g>
+    <rect x="104" y="365" width="144" height="21" rx="5" fill="#7C3AED" fill-opacity=".09" stroke-opacity=".25"/>
+  </g>
+  <text x="176" y="379.5" text-anchor="middle" fill="#6D28D9" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600" letter-spacing=".9">EXECUTION ENGINE</text>
+  <text x="104" y="411" fill="#0F172A" font-size="19" font-weight="600" letter-spacing="-.45">Codex CLI · gpt-6.3-astra</text>
+  <path d="M350.5 366v49" stroke="#DBE3EC"/>
+  <g fill="#F8FAFC" stroke="#DBE3EC">
+    <rect x="374.5" y="373.5" width="123" height="34" rx="7"/>
+    <rect x="507.5" y="373.5" width="132" height="34" rx="7"/>
+    <rect x="649.5" y="373.5" width="116" height="34" rx="7"/>
+    <rect x="775.5" y="373.5" width="186" height="34" rx="7"/>
+    <rect x="971.5" y="373.5" width="176" height="34" rx="7"/>
+  </g>
+  <g fill="#1E293B" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13.5">
+    <text x="436" y="395">apply_patch</text>
+    <text x="573.5" y="395">unified_exec</text>
+    <text x="707.5" y="395">view_image</text>
+    <text x="868.5" y="395">web_search (opt-in)</text>
+    <text x="1059.5" y="395">1.05M ctx (opt-in)</text>
+  </g>
+</svg>

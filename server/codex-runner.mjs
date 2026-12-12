@@ -5,49 +5,85 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 
-const DEFAULT_MODEL = process.env.CODEX_DEFAULT_MODEL || 'gpt-6.2-sol';
-const DEFAULT_REASONING_EFFORT = process.env.CODEX_DEFAULT_REASONING_EFFORT || 'max';
+const PLUGIN_VERSION = '2.0.0';
+const DEFAULT_MODEL = process.env.CODEX_DEFAULT_MODEL || 'gpt-6.3-astra';
+const DEFAULT_REASONING_EFFORT = process.env.CODEX_DEFAULT_REASONING_EFFORT || 'medium';
+const DEFAULT_WEB_SEARCH = process.env.CODEX_DEFAULT_WEB_SEARCH || 'disabled';
+const DEFAULT_VERBOSITY = process.env.CODEX_DEFAULT_VERBOSITY || 'low';
 const DEFAULT_AUTO_ROTATE_TOKENS = Math.max(
   32_000,
-  Number(process.env.CODEX_AUTO_ROTATE_TOKENS) || 175_000
+  Number(process.env.CODEX_AUTO_ROTATE_TOKENS) || 185_000
 );
+const LONG_CONTEXT_WINDOW = 1_050_000;
+const LONG_CONTEXT_AUTO_COMPACT = 900_000;
+const LONG_CONTEXT_AUTO_ROTATE = 750_000;
+const DEFAULT_CONTEXT_WINDOW = 272_000;
+
 const DEFAULT_LANE_IDLE_MINUTES = Math.max(
   5,
   Number(process.env.CODEX_LANE_IDLE_MINUTES) || 45
 );
 const DEFAULT_MAX_COMMANDS = Math.min(
   500,
-  Math.max(5, Number(process.env.CODEX_DEFAULT_MAX_COMMANDS) || 80)
+  Math.max(5, Number(process.env.CODEX_DEFAULT_MAX_COMMANDS) || 120)
+);
+const DEFAULT_LANE_RETENTION_HOURS = Math.max(
+  1,
+  Number(process.env.CODEX_LANE_RETENTION_HOURS) || 24
+);
+const DEFAULT_MAX_STORED_LANES = Math.max(
+  10,
+  Number(process.env.CODEX_MAX_STORED_LANES) || 40
+);
+const DEFAULT_MAX_STORED_JOBS = Math.max(
+  20,
+  Number(process.env.CODEX_MAX_STORED_JOBS) || 200
 );
 const DEFAULT_MAX_IDENTICAL_FAILS = 4;
-const DEFAULT_CONTEXT_WINDOW = 272_000;
+const DEFAULT_MAX_CONSECUTIVE_RECONNECTS = 8;
 
-const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 const VALID_SANDBOXES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
+const VALID_WEB_SEARCH = new Set(['disabled', 'cached', 'indexed', 'live']);
+const VALID_IMAGE_DETAIL = new Set(['auto', 'low', 'high', 'original']);
+const VALID_VERBOSITY = new Set(['low', 'medium', 'high']);
+
 const PROFILE_TO_EFFORT = {
-  max: 'max',
-  heavy: 'high',
-  logic: 'medium',
-  worker: 'low',
   fast: 'low',
+  worker: 'low',
+  balanced: 'medium',
+  logic: 'medium',
+  default: 'medium',
+  heavy: 'high',
+  deep: 'high',
+  xhigh: 'xhigh',
+  max: 'max',
+  ultra: 'ultra',
 };
 
-// Strip Codex desktop plugins/UI features (cuts cold input from ~17k down to ~6.3k tokens)
+const NATIVE_AUDIO_EXTS = new Set(['.wav', '.mp3']);
+const TRANSCODABLE_AUDIO_EXTS = new Set(['.m4a', '.ogg', '.flac', '.aac', '.opus', '.wma', '.webm']);
+const VIDEO_EXTS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.avi', '.m4v']);
+
+// Strip Codex desktop plugins/UI features (cuts cold input tokens to ~2.5k-3.5k)
+// Note: view_image, unified_image_budget, compaction_image_budget, unified_exec, shell_snapshot remain ON.
 const DISABLED_BLOAT_FEATURES = [
   'plugins',
+  'plugin_sharing',
   'apps',
   'browser_use',
   'computer_use',
   'goals',
-  'image_generation',
   'multi_agent',
   'tool_suggest',
   'remote_plugin',
-  'skill_search',
+  'pets',
+  'pets_creation',
   'in_app_browser',
   'in_app_chat',
   'in_app_dictation',
   'in_app_local_automation',
+  'in_app_updates',
   'in_app_voice',
 ];
 
@@ -97,6 +133,27 @@ function checkDangerousCommand(command) {
     }
   }
   return null;
+}
+
+function validateTaskText(raw) {
+  if (typeof raw !== 'string') {
+    throw new Error('Work order text is required (pass a non-empty `task` string).');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === 'undefined' || trimmed === 'null') {
+    throw new Error('Work order text is empty or invalid (received empty/undefined task).');
+  }
+  return trimmed;
+}
+
+function classifyStreamError(message) {
+  const text = String(message || '').trim();
+  const isReconnect = /^Reconnecting\.\.\./i.test(text);
+  const nonRetryable =
+    /insufficient\s+balance|401\s+unauthorized|invalid_api_key|account_deactivated|billing_hard_limit|quota_exceeded/i.test(
+      text
+    );
+  return { text, isReconnect, nonRetryable };
 }
 
 function isTransientTempPath(relPath) {
@@ -260,6 +317,54 @@ function execQuick(cmd, args, opts = {}) {
   }
 }
 
+function findExecutable(name) {
+  const lookup =
+    process.platform === 'win32'
+      ? execQuick('where.exe', [name])
+      : execQuick('which', [name]);
+  if (!lookup) return null;
+  const first = lookup.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
+  return first && fs.existsSync(first) ? first : null;
+}
+
+function enrichCatalogModels(models) {
+  if (!Array.isArray(models)) return [];
+  return models.map((m) => {
+    if (!m || typeof m !== 'object') return m;
+    const slug = String(m.slug || '').toLowerCase();
+    const isModernGpt6 = /^gpt-6(\.\d+)?-(astra|sol|terra|luna)/.test(slug);
+    if (!isModernGpt6) return m;
+
+    const isAstra = slug.includes('astra');
+    const is63Astra = slug === 'gpt-6.3-astra';
+    const existingModalities = Array.isArray(m.input_modalities) ? [...m.input_modalities] : ['text', 'image'];
+    if (isAstra && !existingModalities.includes('audio')) {
+      existingModalities.push('audio');
+    }
+
+    const enriched = {
+      ...m,
+      shell_type: m.shell_type === 'unified_exec' ? m.shell_type : 'unified_exec',
+      apply_patch_tool_type: m.apply_patch_tool_type || 'freeform',
+      supports_parallel_tool_calls: true,
+      supports_image_detail_original: true,
+      supports_search_tool: true,
+      web_search_tool_type: m.web_search_tool_type || 'text_and_image',
+      support_verbosity: true,
+      default_verbosity: m.default_verbosity || 'low',
+      input_modalities: existingModalities,
+      truncation_policy:
+        m.truncation_policy?.mode === 'tokens'
+          ? m.truncation_policy
+          : { mode: 'tokens', limit: 10000 },
+    };
+    if (is63Astra) {
+      enriched.max_context_window = Math.max(Number(m.max_context_window || 0), LONG_CONTEXT_WINDOW);
+    }
+    return enriched;
+  });
+}
+
 function isGitRepo(cwd) {
   return execQuick('git', ['rev-parse', '--is-inside-work-tree'], { cwd }) === 'true';
 }
@@ -401,7 +506,7 @@ function findRolloutFile(threadId) {
   return walk(sessionsRoot, 0);
 }
 
-function readRolloutCacheStats(threadId, contextWindow = DEFAULT_CONTEXT_WINDOW) {
+function readRolloutCacheStats(threadId, fallbackContextWindow = DEFAULT_CONTEXT_WINDOW) {
   const rolloutPath = findRolloutFile(threadId);
   if (!rolloutPath) return null;
 
@@ -419,15 +524,27 @@ function readRolloutCacheStats(threadId, contextWindow = DEFAULT_CONTEXT_WINDOW)
 
     let lastCall = null;
     let threadTotal = null;
+    let reportedContextWindow = null;
     let turnApiCalls = 0;
     let turnInput = 0;
     let turnCached = 0;
     let turnOutput = 0;
     let turnReasoning = 0;
     let prevSeenTotalKey = null;
+    const turnViewedImages = [];
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
+      if (i >= lastTurnStartIdx && line.includes('"view_image"')) {
+        try {
+          const obj = JSON.parse(line);
+          if (obj.type === 'response_item' && obj.payload?.name === 'view_image' && obj.payload?.arguments) {
+            const parsedArgs = JSON.parse(obj.payload.arguments);
+            if (parsedArgs?.path) turnViewedImages.push(parsedArgs.path);
+          }
+        } catch {}
+      }
+
       if (!line.includes('"token_count"')) continue;
       let obj;
       try {
@@ -438,6 +555,10 @@ function readRolloutCacheStats(threadId, contextWindow = DEFAULT_CONTEXT_WINDOW)
       if (obj.type !== 'event_msg' || obj.payload?.type !== 'token_count') continue;
       const info = obj.payload?.info;
       if (!info) continue;
+
+      if (typeof info.model_context_window === 'number' && info.model_context_window > 0) {
+        reportedContextWindow = info.model_context_window;
+      }
 
       const lu = info.last_token_usage;
       const tu = info.total_token_usage;
@@ -462,6 +583,7 @@ function readRolloutCacheStats(threadId, contextWindow = DEFAULT_CONTEXT_WINDOW)
 
     if (!lastCall) return null;
 
+    const effectiveWindow = reportedContextWindow || fallbackContextWindow;
     const lastIn = Number(lastCall.input_tokens || 0);
     const lastCached = Number(lastCall.cached_input_tokens || 0);
     return {
@@ -475,10 +597,11 @@ function readRolloutCacheStats(threadId, contextWindow = DEFAULT_CONTEXT_WINDOW)
       last_context_tokens: lastIn,
       last_call_cached_tokens: lastCached,
       last_call_cache_hit_pct: lastIn > 0 ? round1((100 * lastCached) / lastIn) : 0,
-      context_window: contextWindow,
-      context_used_pct: contextWindow > 0 ? round1((100 * lastIn) / contextWindow) : 0,
+      context_window: effectiveWindow,
+      context_used_pct: effectiveWindow > 0 ? round1((100 * lastIn) / effectiveWindow) : 0,
       thread_total_input_tokens: Number(threadTotal?.input_tokens || 0),
       thread_total_cached_tokens: Number(threadTotal?.cached_input_tokens || 0),
+      turn_viewed_images: turnViewedImages,
     };
   } catch {
     return null;
@@ -491,6 +614,7 @@ export class CodexRunner {
     this.dataDir = dataDir;
     this.jobsDir = path.join(dataDir, 'jobs');
     this.lanesFile = path.join(dataDir, 'lanes.json');
+    this.enrichedCatalogFile = path.join(dataDir, 'enriched-model-catalog.json');
     fs.mkdirSync(this.jobsDir, { recursive: true });
 
     this.workerInstructionsPath = path.join(pluginRoot, 'prompts', 'codex-worker.md');
@@ -502,9 +626,297 @@ export class CodexRunner {
     this.activeThreads = new Map();
     this.cachedBinary = null;
     this.cachedBinaryAt = 0;
+    this._catalogSourceSig = null;
+    this._enrichedCatalogPath = null;
+    this._completedSincePrune = 0;
 
     this._loadLanes();
     this._loadPersistedJobs();
+    this._pruneStoredJobs();
+  }
+
+  _discoverUserCatalogPath() {
+    const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+    const candidates = [];
+    try {
+      const cfg = fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8');
+      const m = cfg.match(/^\s*model_catalog_json\s*=\s*['"]([^'"]+)['"]/m);
+      if (m && m[1]) candidates.push(m[1]);
+    } catch {}
+    candidates.push(
+      path.join(codexHome, 'models_cache.json'),
+      path.join(codexHome, 'cc-switch-model-catalog.json')
+    );
+
+    for (const candidate of candidates) {
+      if (candidate && fs.existsSync(candidate)) {
+        const parsed = safeReadJson(candidate);
+        if (parsed && Array.isArray(parsed.models)) {
+          return candidate;
+        }
+      }
+    }
+    return null;
+  }
+
+  _ensureEnrichedCatalog() {
+    const srcPath = this._discoverUserCatalogPath();
+    if (!srcPath) return null;
+    try {
+      const st = fs.statSync(srcPath);
+      const sig = `${srcPath}:${st.size}:${Math.trunc(st.mtimeMs)}`;
+      if (this._catalogSourceSig === sig && this._enrichedCatalogPath && fs.existsSync(this._enrichedCatalogPath)) {
+        return this._enrichedCatalogPath;
+      }
+      const parsed = safeReadJson(srcPath);
+      if (!parsed || !Array.isArray(parsed.models)) return null;
+      const enriched = { ...parsed, models: enrichCatalogModels(parsed.models) };
+      writeJsonAtomic(this.enrichedCatalogFile, enriched);
+      this._catalogSourceSig = sig;
+      this._enrichedCatalogPath = this.enrichedCatalogFile;
+      return this.enrichedCatalogFile;
+    } catch {
+      return null;
+    }
+  }
+
+  _prepareMediaInputs({ images, imageDetail, audios, videos, videoMaxFrames, cwd }) {
+    const resolvedImages = [];
+    const resolvedAudios = [];
+    const manifestNotes = [];
+    let tempDir = null;
+
+    const ensureTempDir = () => {
+      if (!tempDir) {
+        tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-media-'));
+      }
+      return tempDir;
+    };
+
+    const resolveInputPath = (p) => {
+      const s = String(p || '').trim();
+      if (!s) return null;
+      const abs = path.isAbsolute(s) ? path.resolve(s) : path.resolve(cwd, s);
+      if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+        throw new Error(`Attached media file does not exist: ${abs}`);
+      }
+      return abs;
+    };
+
+    for (const img of images || []) {
+      const abs = resolveInputPath(img);
+      if (abs) {
+        resolvedImages.push({ path: abs, detail: imageDetail });
+      }
+    }
+
+    const needFfmpeg =
+      (Array.isArray(videos) && videos.length > 0) ||
+      (Array.isArray(audios) &&
+        audios.some((a) => !NATIVE_AUDIO_EXTS.has(path.extname(String(a || '')).toLowerCase())));
+    const ffmpegBin = needFfmpeg ? findExecutable('ffmpeg') : null;
+    const ffprobeBin = Array.isArray(videos) && videos.length > 0 ? findExecutable('ffprobe') : null;
+
+    let audioIdx = 0;
+    for (const aud of audios || []) {
+      const abs = resolveInputPath(aud);
+      if (!abs) continue;
+      const ext = path.extname(abs).toLowerCase();
+      if (NATIVE_AUDIO_EXTS.has(ext)) {
+        resolvedAudios.push({ path: abs, source: path.basename(abs) });
+      } else if (TRANSCODABLE_AUDIO_EXTS.has(ext)) {
+        if (!ffmpegBin) {
+          throw new Error(
+            `Audio file "${abs}" requires transcoding to WAV, but ffmpeg was not found in PATH. Convert to .wav/.mp3 or install ffmpeg.`
+          );
+        }
+        const outWav = path.join(ensureTempDir(), `audio_${++audioIdx}.wav`);
+        execFileSync(
+          ffmpegBin,
+          ['-y', '-loglevel', 'error', '-i', abs, '-vn', '-ar', '16000', '-ac', '1', outWav],
+          { timeout: 60_000, windowsHide: true, stdio: 'ignore' }
+        );
+        resolvedAudios.push({ path: outWav, source: path.basename(abs) });
+      } else {
+        throw new Error(
+          `Unsupported audio format "${ext}" for "${abs}". Supported: ${[...NATIVE_AUDIO_EXTS, ...TRANSCODABLE_AUDIO_EXTS].join(', ')}`
+        );
+      }
+    }
+
+    const maxFrames = Math.min(Math.max(Number(videoMaxFrames) || 8, 1), 16);
+    let vidIdx = 0;
+    for (const vid of videos || []) {
+      const abs = resolveInputPath(vid);
+      if (!abs) continue;
+      const ext = path.extname(abs).toLowerCase();
+      if (ext && !VIDEO_EXTS.has(ext)) {
+        throw new Error(
+          `Unsupported video format "${ext}" for "${abs}". Supported: ${[...VIDEO_EXTS].join(', ')}`
+        );
+      }
+      if (!ffmpegBin) {
+        throw new Error(
+          `Video attachment "${abs}" requires ffmpeg in PATH to extract frames and audio track.`
+        );
+      }
+
+      vidIdx++;
+      const vDir = path.join(ensureTempDir(), `video_${vidIdx}`);
+      fs.mkdirSync(vDir, { recursive: true });
+
+      let durationSec = 0;
+      let hasAudio = false;
+      if (ffprobeBin) {
+        const probeRaw = execQuick(ffprobeBin, [
+          '-v', 'error',
+          '-show_entries', 'format=duration:stream=codec_type',
+          '-of', 'json',
+          abs,
+        ]);
+        try {
+          const p = JSON.parse(probeRaw || '{}');
+          durationSec = Number(p.format?.duration || 0);
+          hasAudio = Array.isArray(p.streams) && p.streams.some((s) => s.codec_type === 'audio');
+        } catch {}
+      }
+
+      const fps = durationSec > 0 ? Math.min(2, Math.max(0.1, maxFrames / durationSec)) : 1;
+      const framePattern = path.join(vDir, 'frame_%02d.png');
+      execFileSync(
+        ffmpegBin,
+        [
+          '-y', '-loglevel', 'error', '-i', abs,
+          '-vf', `fps=${fps.toFixed(4)},scale='min(1280,iw)':-2`,
+          '-frames:v', String(maxFrames),
+          framePattern,
+        ],
+        { timeout: 120_000, windowsHide: true, stdio: 'ignore' }
+      );
+
+      const frameFiles = fs
+        .readdirSync(vDir)
+        .filter((f) => f.endsWith('.png'))
+        .sort()
+        .map((f) => path.join(vDir, f));
+
+      const frameDetail = imageDetail === 'auto' ? 'high' : imageDetail;
+      const timestamps = [];
+      for (let i = 0; i < frameFiles.length; i++) {
+        resolvedImages.push({ path: frameFiles[i], detail: frameDetail });
+        const ts =
+          durationSec > 0 && frameFiles.length > 1
+            ? round1((i * durationSec) / Math.max(1, frameFiles.length - 1))
+            : round1(i / fps);
+        timestamps.push(`#${i + 1}@${ts}s`);
+      }
+
+      let audioExtracted = false;
+      if (hasAudio || !ffprobeBin) {
+        const outAudio = path.join(vDir, 'audio_track.wav');
+        try {
+          execFileSync(
+            ffmpegBin,
+            ['-y', '-loglevel', 'error', '-i', abs, '-vn', '-ar', '16000', '-ac', '1', outAudio],
+            { timeout: 60_000, windowsHide: true, stdio: 'ignore' }
+          );
+          if (fs.existsSync(outAudio) && fs.statSync(outAudio).size > 44) {
+            resolvedAudios.push({ path: outAudio, source: `${path.basename(abs)} audio track` });
+            audioExtracted = true;
+          }
+        } catch {}
+      }
+
+      manifestNotes.push(
+        `Video "${path.basename(abs)}"${durationSec > 0 ? ` (${round1(durationSec)}s)` : ''}: ${frameFiles.length} keyframes attached (${timestamps.join(', ')})${audioExtracted ? ' + synchronized audio track attached' : ' (no audio track)'}.`
+      );
+    }
+
+    const useAppServer =
+      resolvedAudios.length > 0 ||
+      (videos && videos.length > 0) ||
+      (resolvedImages.length > 0 && imageDetail !== 'auto');
+
+    return {
+      resolvedImages,
+      resolvedAudios,
+      manifestNotes,
+      useAppServer,
+      tempDir,
+      cleanup: () => {
+        if (!tempDir) return;
+        const dirToClean = tempDir;
+        tempDir = null;
+        setTimeout(() => {
+          try {
+            fs.rmSync(dirToClean, { recursive: true, force: true });
+          } catch {}
+        }, 400).unref();
+      },
+    };
+  }
+
+  _pruneLanesAuto() {
+    const cutoff = Date.now() - DEFAULT_LANE_RETENTION_HOURS * 3_600_000;
+    let changed = false;
+    for (const [key, rec] of [...this.lanes.entries()]) {
+      if (this.activeLanes.has(key)) continue;
+      if ((rec.last_used_at || 0) < cutoff) {
+        this.lanes.delete(key);
+        changed = true;
+      }
+    }
+    if (this.lanes.size > DEFAULT_MAX_STORED_LANES) {
+      const sorted = [...this.lanes.entries()]
+        .filter(([k]) => !this.activeLanes.has(k))
+        .sort((a, b) => (a[1].last_used_at || 0) - (b[1].last_used_at || 0));
+      let excess = this.lanes.size - DEFAULT_MAX_STORED_LANES;
+      for (const [k] of sorted) {
+        if (excess <= 0) break;
+        this.lanes.delete(k);
+        excess--;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  _pruneStoredJobs() {
+    try {
+      const metas = fs
+        .readdirSync(this.jobsDir)
+        .filter((f) => f.endsWith('.meta.json'))
+        .map((f) => {
+          const full = path.join(this.jobsDir, f);
+          try {
+            const st = fs.statSync(full);
+            return { id: f.slice(0, -'.meta.json'.length), mtimeMs: st.mtimeMs };
+          } catch {
+            return null;
+          }
+        })
+        .filter(Boolean)
+        .sort((a, b) => a.mtimeMs - b.mtimeMs);
+
+      if (metas.length <= DEFAULT_MAX_STORED_JOBS) return 0;
+      const toRemove = metas.length - DEFAULT_MAX_STORED_JOBS;
+      let removed = 0;
+      for (let i = 0; i < metas.length && removed < toRemove; i++) {
+        const { id } = metas[i];
+        const live = this.jobs.get(id);
+        if (live && !live.done) continue;
+        for (const ext of ['.meta.json', '.jsonl', '.last.txt']) {
+          try {
+            fs.rmSync(path.join(this.jobsDir, `${id}${ext}`), { force: true });
+          } catch {}
+        }
+        this.jobs.delete(id);
+        removed++;
+      }
+      return removed;
+    } catch {
+      return 0;
+    }
   }
 
   _loadLanes() {
@@ -516,9 +928,13 @@ export class CodexRunner {
         }
       }
     }
+    if (this._pruneLanesAuto()) {
+      this._saveLanes();
+    }
   }
 
   _saveLanes() {
+    this._pruneLanesAuto();
     const obj = {};
     for (const [k, v] of this.lanes.entries()) {
       obj[k] = v;
@@ -555,6 +971,11 @@ export class CodexRunner {
     enforceStructuredOutput,
     leanMode,
     serviceTier,
+    webSearch,
+    longContext,
+    enableImageGeneration,
+    enrichModelCatalog,
+    modelVerbosity,
   }) {
     const payload = {
       cwdKey: normalizeCwdKey(cwd),
@@ -566,6 +987,11 @@ export class CodexRunner {
       schemaHash: enforceStructuredOutput ? fileHashShort(this.outputSchemaPath) : 'none',
       leanMode: Boolean(leanMode),
       serviceTier: serviceTier || 'default',
+      webSearch: webSearch || DEFAULT_WEB_SEARCH,
+      longContext: Boolean(longContext),
+      enableImageGeneration: Boolean(enableImageGeneration),
+      enrichModelCatalog: Boolean(enrichModelCatalog),
+      modelVerbosity: modelVerbosity || DEFAULT_VERBOSITY,
     };
     return sha256Short(JSON.stringify(payload));
   }
@@ -589,7 +1015,7 @@ export class CodexRunner {
       }
       return PROFILE_TO_EFFORT[p];
     }
-    return VALID_EFFORTS.has(DEFAULT_REASONING_EFFORT) ? DEFAULT_REASONING_EFFORT : 'max';
+    return VALID_EFFORTS.has(DEFAULT_REASONING_EFFORT) ? DEFAULT_REASONING_EFFORT : 'medium';
   }
 
   resolveCodexBinary(forceRefresh = false) {
@@ -654,6 +1080,20 @@ export class CodexRunner {
     );
   }
 
+  findLaneRecord(cwd, laneName) {
+    const normCwd = normalizeCwdKey(cwd);
+    const targetLane = String(laneName || 'default').trim() || 'default';
+    let best = null;
+    for (const rec of this.lanes.values()) {
+      if (normalizeCwdKey(rec.cwd) === normCwd && rec.lane === targetLane) {
+        if (!best || (rec.last_used_at || 0) > (best.last_used_at || 0)) {
+          best = rec;
+        }
+      }
+    }
+    return best;
+  }
+
   checkHealth() {
     let binary = null;
     let version = null;
@@ -665,28 +1105,9 @@ export class CodexRunner {
       binaryError = err.message;
     }
 
-    const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
-    const catalogCandidates = [];
-    try {
-      const cfg = fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8');
-      const m = cfg.match(/^\s*model_catalog_json\s*=\s*['"]([^'"]+)['"]/m);
-      if (m && m[1]) catalogCandidates.push(m[1]);
-    } catch {}
-    catalogCandidates.push(
-      path.join(codexHome, 'models_cache.json'),
-      path.join(codexHome, 'cc-switch-model-catalog.json')
-    );
-
-    let catalogPath = null;
-    let catalog = null;
-    for (const candidate of catalogCandidates) {
-      const parsed = safeReadJson(candidate);
-      if (parsed && Array.isArray(parsed.models)) {
-        catalogPath = candidate;
-        catalog = parsed;
-        break;
-      }
-    }
+    const sourceCatalogPath = this._discoverUserCatalogPath();
+    const enrichedCatalogPath = this._ensureEnrichedCatalog();
+    const catalog = safeReadJson(enrichedCatalogPath || sourceCatalogPath);
 
     let defaultModelEntry = null;
     if (catalog && Array.isArray(catalog.models)) {
@@ -695,27 +1116,43 @@ export class CodexRunner {
         defaultModelEntry = {
           slug: found.slug,
           context_window: found.context_window,
+          max_context_window: found.max_context_window || found.context_window,
           auto_compact_token_limit: found.auto_compact_token_limit,
+          shell_type: found.shell_type,
+          apply_patch_tool_type: found.apply_patch_tool_type || null,
+          supports_parallel_tool_calls: Boolean(found.supports_parallel_tool_calls),
+          supports_image_detail_original: Boolean(found.supports_image_detail_original),
+          input_modalities: found.input_modalities || ['text', 'image'],
           supported_reasoning_levels: (found.supported_reasoning_levels || []).map((r) => r.effort),
         };
       }
     }
 
-    const recentJobs = this.listJobs(10);
+    const ffmpegBin = findExecutable('ffmpeg');
+    const ffprobeBin = findExecutable('ffprobe');
+
+    const allLanes = this.listLanes();
+    const warmLanes = allLanes.filter((l) => l.busy || l.idle_minutes <= DEFAULT_LANE_IDLE_MINUTES);
+    const recentJobs = this.listJobs(8);
     return {
       ok: Boolean(binary && version),
-      version: '1.0.1',
+      version: PLUGIN_VERSION,
       codex_binary: binary,
       codex_version: version,
       binary_error: binaryError,
       defaults: {
         model: DEFAULT_MODEL,
-        profile: 'max',
+        profile: 'balanced',
         reasoning_effort: DEFAULT_REASONING_EFFORT,
         reasoning_summary: 'none',
+        model_verbosity: DEFAULT_VERBOSITY,
+        web_search: DEFAULT_WEB_SEARCH,
+        long_context: false,
         sandbox: 'workspace-write',
+        approval_policy: 'never',
         session_mode: 'auto',
         lean_mode: true,
+        enrich_model_catalog: true,
         strict_guard: true,
         allow_destructive: false,
         auto_revert_violations: true,
@@ -723,9 +1160,25 @@ export class CodexRunner {
         max_identical_fail_retries: DEFAULT_MAX_IDENTICAL_FAILS,
         auto_rotate_tokens: DEFAULT_AUTO_ROTATE_TOKENS,
         lane_idle_minutes: DEFAULT_LANE_IDLE_MINUTES,
+        lane_retention_hours: DEFAULT_LANE_RETENTION_HOURS,
+        max_stored_jobs: DEFAULT_MAX_STORED_JOBS,
+      },
+      capabilities: {
+        native_images: true,
+        image_detail_original: true,
+        view_image_self_check: true,
+        native_audio: true,
+        audio_transcoding: Boolean(ffmpegBin),
+        video_ingestion: Boolean(ffmpegBin),
+        ffmpeg_path: ffmpegBin,
+        ffprobe_path: ffprobeBin,
+        thread_fork: true,
+        web_search: true,
+        long_context_1m: true,
       },
       catalog_check: {
-        catalog_path: catalogPath,
+        source_catalog_path: sourceCatalogPath,
+        enriched_catalog_active: Boolean(enrichedCatalogPath),
         default_model_available: Boolean(defaultModelEntry),
         model_info: defaultModelEntry,
       },
@@ -736,8 +1189,10 @@ export class CodexRunner {
         output_schema_hash: fileHashShort(this.outputSchemaPath),
       },
       data_dir: this.dataDir,
-      cached_lanes: this.listLanes(),
-      active_jobs: recentJobs.filter((j) => j.status === 'running').length,
+      cached_lanes_total: allLanes.length,
+      warm_lanes_count: warmLanes.length,
+      cached_lanes: allLanes.slice(0, 8),
+      active_jobs: [...this.jobs.values()].filter((j) => !j.done).length,
       recent_jobs: recentJobs,
     };
   }
@@ -748,6 +1203,7 @@ export class CodexRunner {
     const out = [];
     for (const lane of this.lanes.values()) {
       if (normFilter && normalizeCwdKey(lane.cwd) !== normFilter) continue;
+      const ctxWin = lane.context_window || (lane.long_context ? LONG_CONTEXT_WINDOW : DEFAULT_CONTEXT_WINDOW);
       out.push({
         lane_key: lane.lane_key,
         lane: lane.lane,
@@ -755,10 +1211,12 @@ export class CodexRunner {
         model: lane.model,
         reasoning_effort: lane.reasoning_effort,
         sandbox: lane.sandbox,
+        web_search: lane.web_search || DEFAULT_WEB_SEARCH,
+        long_context: Boolean(lane.long_context),
         thread_id: lane.thread_id,
         turns: lane.turns || 0,
         last_context_tokens: lane.last_context_tokens || 0,
-        context_used_pct: round1((100 * (lane.last_context_tokens || 0)) / DEFAULT_CONTEXT_WINDOW),
+        context_used_pct: round1((100 * (lane.last_context_tokens || 0)) / ctxWin),
         last_call_cache_hit_pct: lane.last_call_cache_hit_pct ?? null,
         idle_minutes: round1((now - (lane.last_used_at || now)) / 60_000),
         busy: this.activeLanes.has(lane.lane_key),
@@ -768,13 +1226,28 @@ export class CodexRunner {
     return out.sort((a, b) => a.idle_minutes - b.idle_minutes);
   }
 
-  manageCache({ action = 'status', cwd = null, lane = null, max_idle_minutes = null }) {
+  manageCache({
+    action = 'status',
+    cwd = null,
+    lane = null,
+    max_idle_minutes = null,
+    limit = 15,
+    include_expired = false,
+  }) {
     if (action === 'status') {
+      const all = this.listLanes(cwd);
+      const warm = all.filter((l) => l.busy || l.idle_minutes <= DEFAULT_LANE_IDLE_MINUTES);
+      const expiredCount = all.length - warm.length;
+      const cap = Math.min(Math.max(Number(limit) || 15, 1), 50);
+      const shown = (include_expired ? all : warm).slice(0, cap);
       return {
         action: 'status',
         auto_rotate_tokens: DEFAULT_AUTO_ROTATE_TOKENS,
         lane_idle_minutes: DEFAULT_LANE_IDLE_MINUTES,
-        lanes: this.listLanes(cwd),
+        total_lanes: all.length,
+        warm_lanes: warm.length,
+        expired_lanes: expiredCount,
+        lanes: shown,
       };
     }
 
@@ -814,7 +1287,69 @@ export class CodexRunner {
     throw new Error(`Unknown cache action "${action}". Allowed: status, reset, prune.`);
   }
 
-  _buildArgs({
+  _buildSharedConfigFlags({
+    reasoningEffort,
+    sandbox,
+    useSilentWorkerPrompt,
+    leanMode,
+    serviceTier,
+    webSearch,
+    longContext,
+    enableImageGeneration,
+    enrichedCatalogPath,
+    modelVerbosity,
+  }) {
+    const flags = [];
+    // Keep ALL model/sandbox/feature/instruction flags 100% IDENTICAL across exec, resume, fork, and app-server
+    flags.push('-c', `model_reasoning_effort="${reasoningEffort}"`);
+    flags.push('-c', 'model_reasoning_summary="none"');
+    flags.push('-c', 'hide_agent_reasoning=true');
+    flags.push('-c', 'suppress_unstable_features_warning=true');
+    flags.push('-c', 'approval_policy="never"');
+    flags.push('-c', 'notify=[]');
+    flags.push('-c', `sandbox_mode="${sandbox}"`);
+
+    if (modelVerbosity) {
+      flags.push('-c', `model_verbosity="${modelVerbosity}"`);
+    }
+    if (webSearch) {
+      flags.push('-c', `web_search="${webSearch}"`);
+    }
+    if (longContext) {
+      flags.push('-c', `model_context_window=${LONG_CONTEXT_WINDOW}`);
+      flags.push('-c', `model_auto_compact_token_limit=${LONG_CONTEXT_AUTO_COMPACT}`);
+    }
+    if (serviceTier) {
+      flags.push('-c', `service_tier="${serviceTier}"`);
+    }
+    if (enrichedCatalogPath) {
+      flags.push('-c', `model_catalog_json="${toTomlPath(enrichedCatalogPath)}"`);
+    }
+
+    if (leanMode) {
+      flags.push('-c', 'mcp_servers.node_repl.enabled=false');
+      for (const feat of DISABLED_BLOAT_FEATURES) {
+        flags.push('--disable', feat);
+      }
+      if (!enableImageGeneration) {
+        flags.push('--disable', 'image_generation');
+      } else {
+        flags.push('--enable', 'image_generation');
+      }
+      for (const feat of ENABLED_LEAN_FEATURES) {
+        flags.push('--enable', feat);
+      }
+    } else if (enableImageGeneration) {
+      flags.push('--enable', 'image_generation');
+    }
+
+    if (useSilentWorkerPrompt && fs.existsSync(this.workerInstructionsPath)) {
+      flags.push('-c', `model_instructions_file="${toTomlPath(this.workerInstructionsPath)}"`);
+    }
+    return flags;
+  }
+
+  _buildExecArgs({
     invokeMode,
     threadId,
     cwd,
@@ -822,41 +1357,40 @@ export class CodexRunner {
     reasoningEffort,
     sandbox,
     writableDirs,
-    images,
+    resolvedImages,
     lastMessagePath,
     useSilentWorkerPrompt,
     enforceStructuredOutput,
     leanMode,
     serviceTier,
+    webSearch,
+    longContext,
+    enableImageGeneration,
+    enrichedCatalogPath,
+    modelVerbosity,
   }) {
-    const args = invokeMode === 'resume' ? ['exec', 'resume'] : ['exec'];
+    const args =
+      invokeMode === 'resume'
+        ? ['exec', 'resume']
+        : invokeMode === 'fork'
+          ? ['exec', 'fork']
+          : ['exec'];
 
-    // Keep ALL model/sandbox/feature/instruction flags 100% IDENTICAL between exec & exec resume
     args.push('-m', model);
-    args.push('-c', `model_reasoning_effort="${reasoningEffort}"`);
-    args.push('-c', 'model_reasoning_summary="none"');
-    args.push('-c', 'hide_agent_reasoning=true');
-    args.push('-c', 'suppress_unstable_features_warning=true');
-    args.push('-c', 'notify=[]');
-    args.push('-c', `sandbox_mode="${sandbox}"`);
-
-    if (serviceTier) {
-      args.push('-c', `service_tier="${serviceTier}"`);
-    }
-
-    if (leanMode) {
-      args.push('-c', 'mcp_servers.node_repl.enabled=false');
-      for (const feat of DISABLED_BLOAT_FEATURES) {
-        args.push('--disable', feat);
-      }
-      for (const feat of ENABLED_LEAN_FEATURES) {
-        args.push('--enable', feat);
-      }
-    }
-
-    if (useSilentWorkerPrompt && fs.existsSync(this.workerInstructionsPath)) {
-      args.push('-c', `model_instructions_file="${toTomlPath(this.workerInstructionsPath)}"`);
-    }
+    args.push(
+      ...this._buildSharedConfigFlags({
+        reasoningEffort,
+        sandbox,
+        useSilentWorkerPrompt,
+        leanMode,
+        serviceTier,
+        webSearch,
+        longContext,
+        enableImageGeneration,
+        enrichedCatalogPath,
+        modelVerbosity,
+      })
+    );
 
     if (invokeMode === 'exec') {
       args.push('-C', cwd);
@@ -873,30 +1407,69 @@ export class CodexRunner {
       args.push('--output-schema', this.outputSchemaPath);
     }
 
-    for (const img of images || []) {
-      if (img) args.push('-i', path.resolve(img));
+    for (const img of resolvedImages || []) {
+      if (img?.path) args.push('-i', img.path);
     }
 
-    if (invokeMode === 'resume') {
+    if (invokeMode === 'resume' || invokeMode === 'fork') {
       args.push(threadId);
     }
     args.push('-');
     return args;
   }
 
-  _wrapPrompt(task, { invokeMode, enforceStructuredOutput, allowedPaths, forbiddenPaths }) {
-    const lines = [invokeMode === 'resume' ? '[NEXT]' : '[WORK]'];
+  _buildAppServerArgs({
+    reasoningEffort,
+    sandbox,
+    useSilentWorkerPrompt,
+    leanMode,
+    serviceTier,
+    webSearch,
+    longContext,
+    enableImageGeneration,
+    enrichedCatalogPath,
+    modelVerbosity,
+  }) {
+    return [
+      'app-server',
+      '--stdio',
+      ...this._buildSharedConfigFlags({
+        reasoningEffort,
+        sandbox,
+        useSilentWorkerPrompt,
+        leanMode,
+        serviceTier,
+        webSearch,
+        longContext,
+        enableImageGeneration,
+        enrichedCatalogPath,
+        modelVerbosity,
+      }),
+    ];
+  }
+
+  _wrapPrompt(task, { invokeMode, enforceStructuredOutput, allowedPaths, forbiddenPaths, mediaManifestNotes }) {
+    const tag = invokeMode === 'resume' ? '[NEXT]' : invokeMode === 'fork' ? '[FORK]' : '[WORK]';
+    const lines = [tag];
     if (allowedPaths?.length) {
-      lines.push(`ALLOWED_PATHS (STRICT WHITELIST — TOUCH NOTHING ELSE): ${allowedPaths.join(', ')}`);
+      lines.push(`ALLOWED_PATHS (WRITE WHITELIST — MODIFY NOTHING ELSE): ${allowedPaths.join(', ')}`);
     }
     if (forbiddenPaths?.length) {
-      lines.push(`FORBIDDEN_PATHS (DO NOT TOUCH): ${forbiddenPaths.join(', ')}`);
+      lines.push(
+        `FORBIDDEN_PATHS (READ-ONLY — MAY READ AS INPUTS, NEVER MODIFY OR DELETE): ${forbiddenPaths.join(', ')}`
+      );
     }
-    lines.push(String(task).trim());
+    if (mediaManifestNotes?.length) {
+      lines.push('MEDIA_ATTACHMENTS:');
+      for (const note of mediaManifestNotes) {
+        lines.push(`- ${note}`);
+      }
+    }
+    lines.push(validateTaskText(task));
     lines.push(
       enforceStructuredOutput
-        ? 'Execute directly without commentary. Obey path boundaries strictly. Final output: schema JSON only.'
-        : 'Execute directly without commentary. Obey path boundaries strictly. Output ONLY OK or ERR:<reason>.'
+        ? 'Execute directly without commentary. Obey write boundaries strictly. Final output: schema JSON only.'
+        : 'Execute directly without commentary. Obey write boundaries strictly. Output ONLY OK or ERR:<reason>.'
     );
     return lines.join('\n') + '\n';
   }
@@ -925,7 +1498,7 @@ export class CodexRunner {
         lane: String(t.lane || `batch-${idx + 1}`),
         cwd,
         cwdKey: normalizeCwdKey(cwd),
-        task: t.task,
+        task: validateTaskText(t.task ?? t.instruction ?? t.prompt),
         allowed_paths: allowedPaths,
         forbidden_paths: forbiddenPaths,
         profile: t.profile || params.profile,
@@ -940,6 +1513,13 @@ export class CodexRunner {
         max_files_changed: t.max_files_changed || params.max_files_changed,
         session_mode: t.session_mode || params.session_mode || 'auto',
         service_tier: t.service_tier || params.service_tier,
+        web_search: t.web_search || params.web_search,
+        long_context: t.long_context ?? params.long_context,
+        images: t.images,
+        audios: t.audios,
+        videos: t.videos,
+        image_detail: t.image_detail || params.image_detail,
+        video_max_frames: t.video_max_frames || params.video_max_frames,
       };
     });
 
@@ -981,7 +1561,6 @@ export class CodexRunner {
         const idx = cursor++;
         if (idx >= normalized.length) break;
         const item = normalized[idx];
-        // Collect disjoint allowed_paths owned by sibling parallel workers in the same cwd
         const siblingAllowedPaths = normalized
           .filter((other, oIdx) => oIdx !== idx && other.cwdKey === item.cwdKey)
           .flatMap((other) => other.allowed_paths);
@@ -1007,6 +1586,13 @@ export class CodexRunner {
               max_files_changed: item.max_files_changed,
               session_mode: item.session_mode,
               service_tier: item.service_tier,
+              web_search: item.web_search,
+              long_context: item.long_context,
+              images: item.images,
+              audios: item.audios,
+              videos: item.videos,
+              image_detail: item.image_detail,
+              video_max_frames: item.video_max_frames,
               async: false,
             },
             onProgress
@@ -1034,6 +1620,7 @@ export class CodexRunner {
     let completed = 0;
     let failed = 0;
     let guardBlocked = 0;
+    let budgetReached = 0;
     let allGuardsPassed = true;
     let totalFilesChanged = 0;
 
@@ -1041,6 +1628,7 @@ export class CodexRunner {
       const st = r.report?.status;
       if (st === 'completed') completed++;
       else if (st === 'guard_blocked') guardBlocked++;
+      else if (st === 'budget_reached') budgetReached++;
       else failed++;
       if (r.report?.guard_audit && !r.report.guard_audit.passed) {
         allGuardsPassed = false;
@@ -1049,12 +1637,16 @@ export class CodexRunner {
     }
 
     return {
-      status: failed === 0 && guardBlocked === 0 && allGuardsPassed ? 'completed' : 'failed',
+      status:
+        failed === 0 && guardBlocked === 0 && budgetReached === 0 && allGuardsPassed
+          ? 'completed'
+          : 'failed',
       summary: {
         total: results.length,
         completed,
         failed,
         guard_blocked: guardBlocked,
+        budget_reached: budgetReached,
         all_guards_passed: allGuardsPassed,
         total_files_changed: totalFilesChanged,
         total_duration_ms: Date.now() - batchStartedAt,
@@ -1065,7 +1657,9 @@ export class CodexRunner {
   }
 
   async runTask(params, onProgress) {
-    const requestedMode = params.mode === 'resume' ? 'resume' : 'exec';
+    const requestedMode =
+      params.mode === 'resume' ? 'resume' : params.mode === 'fork' ? 'fork' : 'exec';
+    const validatedTask = validateTaskText(params.task ?? params.instruction ?? params.prompt);
     const cwd = path.resolve(params.cwd || process.cwd());
     if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
       throw new Error(`Working directory does not exist or is not a directory: ${cwd}`);
@@ -1079,6 +1673,32 @@ export class CodexRunner {
         `Invalid sandbox "${sandbox}". Allowed: ${[...VALID_SANDBOXES].join(', ')}`
       );
     }
+
+    const webSearch = String(params.web_search || DEFAULT_WEB_SEARCH).trim().toLowerCase();
+    if (!VALID_WEB_SEARCH.has(webSearch)) {
+      throw new Error(
+        `Invalid web_search "${webSearch}". Allowed: ${[...VALID_WEB_SEARCH].join(', ')}`
+      );
+    }
+
+    const imageDetail = String(params.image_detail || 'auto').trim().toLowerCase();
+    if (!VALID_IMAGE_DETAIL.has(imageDetail)) {
+      throw new Error(
+        `Invalid image_detail "${imageDetail}". Allowed: ${[...VALID_IMAGE_DETAIL].join(', ')}`
+      );
+    }
+
+    const modelVerbosity = String(params.model_verbosity || DEFAULT_VERBOSITY).trim().toLowerCase();
+    if (!VALID_VERBOSITY.has(modelVerbosity)) {
+      throw new Error(
+        `Invalid model_verbosity "${modelVerbosity}". Allowed: ${[...VALID_VERBOSITY].join(', ')}`
+      );
+    }
+
+    const longContext = Boolean(params.long_context);
+    const enableImageGeneration = Boolean(params.enable_image_generation);
+    const enrichModelCatalog = params.enrich_model_catalog !== false;
+    const enrichedCatalogPath = enrichModelCatalog ? this._ensureEnrichedCatalog() : null;
 
     const timeoutSec = Math.min(Math.max(Number(params.timeout_sec) || 900, 15), 3600);
     const useSilentWorkerPrompt = params.use_silent_worker_prompt !== false;
@@ -1115,13 +1735,14 @@ export class CodexRunner {
     const serviceTier = params.service_tier ? String(params.service_tier).trim() : null;
 
     const isAsync = Boolean(params.async);
-    const laneName = String(params.lane || 'default').trim() || 'default';
+    const laneName = String(params.target_lane || params.lane || 'default').trim() || 'default';
     const sessionMode = params.fresh_session
       ? 'fresh'
       : String(params.session_mode || 'auto').trim().toLowerCase();
+    const defaultRotateForMode = longContext ? LONG_CONTEXT_AUTO_ROTATE : DEFAULT_AUTO_ROTATE_TOKENS;
     const autoRotateTokens = Math.max(
       32_000,
-      Number(params.auto_rotate_tokens) || DEFAULT_AUTO_ROTATE_TOKENS
+      Number(params.auto_rotate_tokens) || defaultRotateForMode
     );
 
     const laneKey = this._computeLaneKey({
@@ -1134,6 +1755,11 @@ export class CodexRunner {
       enforceStructuredOutput,
       leanMode,
       serviceTier,
+      webSearch,
+      longContext,
+      enableImageGeneration,
+      enrichModelCatalog,
+      modelVerbosity,
     });
 
     let invokeMode = requestedMode;
@@ -1144,6 +1770,15 @@ export class CodexRunner {
     if (requestedMode === 'resume') {
       if (!targetThreadId) {
         throw new Error('thread_id is required for codex_resume.');
+      }
+      threadReused = true;
+    } else if (requestedMode === 'fork') {
+      if (!targetThreadId) {
+        throw new Error('thread_id (or source_lane with an existing warm thread) is required for codex_fork.');
+      }
+      if (params.target_lane && this.activeLanes.has(laneKey)) {
+        const busyId = this.activeLanes.get(laneKey);
+        throw new Error(`Target cache lane "${laneName}" is already busy with running job ${busyId}.`);
       }
       threadReused = true;
     } else {
@@ -1174,12 +1809,22 @@ export class CodexRunner {
       }
     }
 
-    if (targetThreadId && this.activeThreads.has(targetThreadId)) {
+    if (targetThreadId && requestedMode !== 'fork' && this.activeThreads.has(targetThreadId)) {
       const busyId = this.activeThreads.get(targetThreadId);
       throw new Error(
         `Thread ${targetThreadId} is already busy with running job ${busyId}. Wait for completion before resuming.`
       );
     }
+
+    // Prepare multimodal inputs (images, audios, videos) cleanly before spawning
+    const media = this._prepareMediaInputs({
+      images: params.images,
+      imageDetail,
+      audios: params.audios,
+      videos: params.videos,
+      videoMaxFrames: params.video_max_frames,
+      cwd,
+    });
 
     const spawnOpts = {
       requestedMode,
@@ -1189,19 +1834,27 @@ export class CodexRunner {
       autoRotatedReason,
       laneName,
       laneKey,
+      trackLane: requestedMode === 'exec' || (requestedMode === 'fork' && Boolean(params.target_lane)),
       cwd,
       model,
       reasoningEffort,
       sandbox,
       writableDirs: params.writable_dirs,
-      images: params.images,
-      task: params.task,
+      media,
+      task: validatedTask,
       timeoutSec,
       isAsync,
       useSilentWorkerPrompt,
       enforceStructuredOutput,
       leanMode,
       serviceTier,
+      webSearch,
+      longContext,
+      autoRotateTokens,
+      enableImageGeneration,
+      enrichModelCatalog,
+      enrichedCatalogPath,
+      modelVerbosity,
       guardConfig: {
         strictGuard,
         allowDestructive,
@@ -1230,9 +1883,18 @@ export class CodexRunner {
     ) {
       this.lanes.delete(laneKey);
       this._saveLanes();
+      const retryMedia = this._prepareMediaInputs({
+        images: params.images,
+        imageDetail,
+        audios: params.audios,
+        videos: params.videos,
+        videoMaxFrames: params.video_max_frames,
+        cwd,
+      });
       return await this._spawnAndRun(
         {
           ...spawnOpts,
+          media: retryMedia,
           invokeMode: 'exec',
           targetThreadId: null,
           threadReused: false,
@@ -1245,14 +1907,31 @@ export class CodexRunner {
     return report;
   }
 
-  _triggerGuardKill(job, reason, offendingCommand = null) {
+  _triggerGuardKill(job, reason, offendingCommand = null, stopKind = 'destructive_command') {
     if (job.done || job.guardState.blockedReason) return;
+    job.guardState.stopKind = stopKind;
+    job.guardState.securityBlocked = true;
     job.guardState.blockedReason = reason;
     job.guardState.offendingCommand = offendingCommand
       ? truncateText(offendingCommand, 300)
       : null;
     job.status = 'guard_blocked';
     job.errors.push(`GUARD BLOCKED: ${reason}`);
+    if (job.child?.pid) {
+      killProcessTree(job.child.pid);
+    }
+  }
+
+  _triggerBudgetStop(job, reason, offendingCommand = null) {
+    if (job.done || job.guardState.blockedReason) return;
+    job.guardState.stopKind = 'command_budget';
+    job.guardState.budgetReached = true;
+    job.guardState.blockedReason = reason;
+    job.guardState.offendingCommand = offendingCommand
+      ? truncateText(offendingCommand, 300)
+      : null;
+    job.status = 'budget_reached';
+    job.warnings.push(`BUDGET STOP: ${reason}`);
     if (job.child?.pid) {
       killProcessTree(job.child.pid);
     }
@@ -1288,7 +1967,6 @@ export class CodexRunner {
       const otherEnd = other.done ? (other.finishedAt ?? 0) : Date.now();
       if (!otherStart || !otherEnd) continue;
 
-      // Include any job overlapping in time (with 1.5s slack for filesystem mtime skew)
       if (otherStart <= myEnd + 1500 && otherEnd + 1500 >= myStart) {
         const otherAllowed =
           other.guardConfig?.allowedPaths ||
@@ -1311,7 +1989,6 @@ export class CodexRunner {
     const gc = job.guardConfig;
     const gs = job.guardState;
 
-    // Collect all observed file mutations from git/fs snapshot + JSONL file_change events
     const changedEntries = new Map();
     for (const ev of job.observedFileEvents || []) {
       const rel = normalizeRelPath(ev.path, job.cwd);
@@ -1359,14 +2036,12 @@ export class CodexRunner {
       const inOwnAllowed =
         gc.allowedPaths.length > 0 && pathMatchesAny(item.path, gc.allowedPaths, job.cwd);
 
-      // Ignore OS/Office/runtime transient lock & temp files unless explicitly allowed
       if (!isOwnEvent && !inOwnAllowed && isTransientTempPath(item.path)) {
         changedEntries.delete(key);
         ignoredTransientFiles.push(item.path);
         continue;
       }
 
-      // Ignore concurrent git/fs deltas owned by an overlapping sibling lane (batch or async exec)
       if (
         item.source !== 'event' &&
         !isOwnEvent &&
@@ -1412,7 +2087,6 @@ export class CodexRunner {
       }
     }
 
-    // Re-capture post-revert git/fs state if we reverted anything so observed_evidence reflects true final disk state
     if (autoReverted.length > 0) {
       if (job.afterGit) {
         job.afterGit = captureGitState(job.cwd);
@@ -1443,11 +2117,15 @@ export class CodexRunner {
     gs.ignoredTransientFiles = ignoredTransientFiles;
     gs.maxFilesExceeded = maxFilesExceeded;
     gs.passed =
-      !gs.blockedReason && !gs.loopDetected && violations.length === 0 && !maxFilesExceeded;
+      !gs.securityBlocked && !gs.loopDetected && violations.length === 0 && !maxFilesExceeded;
 
-    if (!gs.passed && job.status === 'completed') {
+    if (!gs.passed && (job.status === 'completed' || job.status === 'budget_reached')) {
       job.status = 'guard_blocked';
-      if (!gs.blockedReason && violations.length > 0) {
+      if (gs.stopKind === 'none' || gs.stopKind === 'command_budget') {
+        gs.stopKind = 'scope_violation';
+      }
+      if (violations.length > 0 && !gs.securityBlocked) {
+        gs.securityBlocked = true;
         gs.blockedReason = `Scope violation on ${violations.length} path(s): ${violations
           .map((v) => `${v.path} (${v.reason})`)
           .join(', ')}`;
@@ -1463,6 +2141,132 @@ export class CodexRunner {
     job.finalGitDiffStat = gitDiffStat;
   }
 
+  _handleCommandStarted(job, cmdStr, onProgress) {
+    const gc = job.guardConfig;
+    job.activeCommand = truncateText(cmdStr, 200);
+
+    if (gc.strictGuard && !gc.allowDestructive) {
+      const hitRule = checkDangerousCommand(cmdStr);
+      if (hitRule) {
+        this._triggerGuardKill(
+          job,
+          `Forbidden destructive command rule "${hitRule}"`,
+          cmdStr,
+          'destructive_command'
+        );
+        return;
+      }
+    }
+
+    if (gc.strictGuard && job.observedCommands.length + 1 > gc.maxCommands) {
+      this._triggerBudgetStop(
+        job,
+        `Reached max_commands budget (${gc.maxCommands})`,
+        cmdStr
+      );
+      return;
+    }
+
+    onProgress?.(job.eventCount, `Exec: ${job.activeCommand}`);
+  }
+
+  _handleCommandCompleted(job, cmdStr, exitCode, aggregatedOutput, onProgress) {
+    const gc = job.guardConfig;
+    const gs = job.guardState;
+    job.activeCommand = null;
+    const maxOut = exitCode === 0 ? 350 : 1200;
+    job.observedCommands.push({
+      command: truncateText(cmdStr, 400),
+      exit_code: exitCode,
+      output_preview: truncateText(aggregatedOutput || '', maxOut),
+    });
+
+    if (gc.strictGuard) {
+      const normCmd = cmdStr.replace(/\s+/g, ' ').trim();
+      if (typeof exitCode === 'number' && exitCode !== 0) {
+        if (gs.lastFailedCmd === normCmd) {
+          gs.identicalFailStreak++;
+        } else {
+          gs.lastFailedCmd = normCmd;
+          gs.identicalFailStreak = 1;
+        }
+        if (gs.identicalFailStreak >= DEFAULT_MAX_IDENTICAL_FAILS) {
+          gs.loopDetected = true;
+          this._triggerGuardKill(
+            job,
+            `Spin-loop detected: identical failing command repeated ${gs.identicalFailStreak} times without progress`,
+            cmdStr,
+            'spin_loop'
+          );
+          return;
+        }
+      } else {
+        gs.lastFailedCmd = null;
+        gs.identicalFailStreak = 0;
+      }
+    }
+
+    onProgress?.(
+      job.eventCount,
+      `Done (exit=${exitCode ?? '?'}): ${truncateText(cmdStr, 100)}`
+    );
+  }
+
+  _handleFileChangeCompleted(job, changes) {
+    const gc = job.guardConfig;
+    const gs = job.guardState;
+    gs.lastFailedCmd = null;
+    gs.identicalFailStreak = 0;
+
+    for (const ch of changes) {
+      const rel = normalizeRelPath(ch.path || ch.file_path || '', job.cwd);
+      const rawKind = ch.kind;
+      const kind =
+        typeof rawKind === 'string'
+          ? rawKind
+          : typeof rawKind?.type === 'string'
+            ? rawKind.type
+            : ch.type || 'modified';
+      job.observedFileEvents.push({ path: rel || 'unknown', kind });
+
+      if (gc.killOnScopeViolation && rel) {
+        const v = this._checkPathViolation(rel, gc, job.cwd);
+        if (v) {
+          this._triggerGuardKill(
+            job,
+            `Live file-scope violation on "${rel}" (${v.reason})`,
+            null,
+            'scope_violation'
+          );
+          return;
+        }
+      }
+    }
+  }
+
+  _handleStreamError(job, message) {
+    const info = classifyStreamError(message);
+    if (info.isReconnect) {
+      if (job.warnings.length < 20) {
+        job.warnings.push(truncateText(info.text, 260));
+      }
+      job.consecutiveReconnects++;
+      if (info.nonRetryable && job.consecutiveReconnects >= 2) {
+        job.status = 'failed';
+        job.errors.push(`Non-retryable upstream API error: ${truncateText(info.text, 260)}`);
+        if (job.child?.pid) killProcessTree(job.child.pid);
+      } else if (job.consecutiveReconnects >= DEFAULT_MAX_CONSECUTIVE_RECONNECTS) {
+        job.status = 'failed';
+        job.errors.push(
+          `Aborted after ${job.consecutiveReconnects} consecutive network reconnect failures: ${truncateText(info.text, 220)}`
+        );
+        if (job.child?.pid) killProcessTree(job.child.pid);
+      }
+    } else {
+      job.errors.push(info.text);
+    }
+  }
+
   async _spawnAndRun(opts, onProgress) {
     const binary = this.resolveCodexBinary();
     const jobId = `cx_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
@@ -1472,47 +2276,39 @@ export class CodexRunner {
 
     const beforeGit = captureGitState(opts.cwd);
     const beforeFs = beforeGit ? null : captureFsSnapshot(opts.cwd);
-
-    const args = this._buildArgs({
-      invokeMode: opts.invokeMode,
-      threadId: opts.targetThreadId,
-      cwd: opts.cwd,
-      model: opts.model,
-      reasoningEffort: opts.reasoningEffort,
-      sandbox: opts.sandbox,
-      writableDirs: opts.writableDirs,
-      images: opts.images,
-      lastMessagePath,
-      useSilentWorkerPrompt: opts.useSilentWorkerPrompt,
-      enforceStructuredOutput: opts.enforceStructuredOutput,
-      leanMode: opts.leanMode,
-      serviceTier: opts.serviceTier,
-    });
+    const useAppServer = Boolean(opts.media?.useAppServer);
+    const transport = useAppServer ? 'app-server' : 'exec';
 
     const promptText = this._wrapPrompt(opts.task, {
       invokeMode: opts.invokeMode,
       enforceStructuredOutput: opts.enforceStructuredOutput,
       allowedPaths: opts.guardConfig.allowedPaths,
       forbiddenPaths: opts.guardConfig.forbiddenPaths,
+      mediaManifestNotes: opts.media?.manifestNotes,
     });
 
     const job = {
       id: jobId,
       mode: opts.invokeMode,
+      transport,
       laneName: opts.laneName,
       laneKey: opts.laneKey,
       threadReused: opts.threadReused,
       autoRotatedReason: opts.autoRotatedReason,
+      autoRotateTokens: opts.autoRotateTokens,
       cwd: opts.cwd,
       cwdKey: normalizeCwdKey(opts.cwd),
       model: opts.model,
       reasoningEffort: opts.reasoningEffort,
       sandbox: opts.sandbox,
+      webSearch: opts.webSearch,
+      longContext: opts.longContext,
       binary,
       logPath,
       lastMessagePath,
       metaPath,
-      threadId: opts.targetThreadId || null,
+      threadId: opts.invokeMode === 'fork' ? null : opts.targetThreadId || null,
+      sourceThreadId: opts.invokeMode === 'fork' ? opts.targetThreadId : null,
       status: 'running',
       startedAt: Date.now(),
       finishedAt: null,
@@ -1527,22 +2323,34 @@ export class CodexRunner {
       finalGitDiffStat: null,
       observedCommands: [],
       observedFileEvents: [],
+      observedImageViews: [],
+      observedWebSearches: [],
       activeCommand: null,
       eventCount: 0,
       lastAgentMessage: null,
       usage: null,
       rolloutStats: null,
       errors: [],
+      warnings: [],
+      consecutiveReconnects: 0,
       stderrTail: '',
       child: null,
       timeoutTimer: null,
       done: false,
       waiters: [],
       enforceStructuredOutput: opts.enforceStructuredOutput,
-      trackLane: opts.requestedMode === 'exec',
+      trackLane: opts.trackLane,
+      mediaStats: {
+        images: opts.media?.resolvedImages?.length || 0,
+        audios: opts.media?.resolvedAudios?.length || 0,
+        videos: opts.media?.manifestNotes?.length || 0,
+      },
       guardConfig: opts.guardConfig,
       guardState: {
         passed: true,
+        stopKind: 'none',
+        securityBlocked: false,
+        budgetReached: false,
         blockedReason: null,
         offendingCommand: null,
         scopeViolations: [],
@@ -1564,31 +2372,6 @@ export class CodexRunner {
     }
 
     const logStream = fs.createWriteStream(logPath, { flags: 'a', encoding: 'utf8' });
-
-    const child = spawn(binary, args, {
-      cwd: opts.cwd,
-      env: { ...process.env },
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-    job.child = child;
-    this.jobs.set(jobId, job);
-
-    child.stdin.on('error', () => {});
-    child.stdin.end(promptText, 'utf8');
-
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    rl.on('line', (line) => {
-      if (!line.trim()) return;
-      logStream.write(line + '\n');
-      job.eventCount++;
-      this._handleJsonlLine(job, line, onProgress);
-    });
-
-    child.stderr.on('data', (chunk) => {
-      const s = chunk.toString('utf8');
-      job.stderrTail = (job.stderrTail + s).slice(-8192);
-    });
 
     const finalize = (status, exitCode, signal) => {
       if (job.done) return;
@@ -1617,18 +2400,25 @@ export class CodexRunner {
       job.afterGit = captureGitState(opts.cwd);
       job.afterFs = job.afterGit ? null : captureFsSnapshot(opts.cwd);
 
-      // Run post-execution scope cage audit & auto-revert unauthorized mutations
       this._auditAndEnforcePostRunScope(job);
 
       try {
-        if (fs.existsSync(lastMessagePath)) {
+        if (!useAppServer && fs.existsSync(lastMessagePath)) {
           const fileMsg = fs.readFileSync(lastMessagePath, 'utf8').trim();
           if (fileMsg) job.lastAgentMessage = fileMsg;
         }
       } catch {}
 
       if (job.threadId) {
-        job.rolloutStats = readRolloutCacheStats(job.threadId);
+        const fallbackWin = job.longContext ? LONG_CONTEXT_WINDOW : DEFAULT_CONTEXT_WINDOW;
+        job.rolloutStats = readRolloutCacheStats(job.threadId, fallbackWin);
+        if (job.rolloutStats?.turn_viewed_images?.length) {
+          for (const p of job.rolloutStats.turn_viewed_images) {
+            if (!job.observedImageViews.includes(p)) {
+              job.observedImageViews.push(p);
+            }
+          }
+        }
       }
 
       this._updateLaneAfterJob(job);
@@ -1637,17 +2427,93 @@ export class CodexRunner {
         logStream.end();
       } catch {}
 
+      try {
+        opts.media?.cleanup?.();
+      } catch {}
+
       const report = this.buildJobReport(job);
       try {
         fs.writeFileSync(metaPath, JSON.stringify(report, null, 2), 'utf8');
       } catch {}
       job.persistedReport = report;
 
+      this._completedSincePrune++;
+      if (this._completedSincePrune >= 10) {
+        this._completedSincePrune = 0;
+        this._pruneStoredJobs();
+      }
+
       for (const resolve of job.waiters) {
         resolve(report);
       }
       job.waiters = [];
     };
+
+    const args = useAppServer
+      ? this._buildAppServerArgs({
+          reasoningEffort: opts.reasoningEffort,
+          sandbox: opts.sandbox,
+          useSilentWorkerPrompt: opts.useSilentWorkerPrompt,
+          leanMode: opts.leanMode,
+          serviceTier: opts.serviceTier,
+          webSearch: opts.webSearch,
+          longContext: opts.longContext,
+          enableImageGeneration: opts.enableImageGeneration,
+          enrichedCatalogPath: opts.enrichedCatalogPath,
+          modelVerbosity: opts.modelVerbosity,
+        })
+      : this._buildExecArgs({
+          invokeMode: opts.invokeMode,
+          threadId: opts.targetThreadId,
+          cwd: opts.cwd,
+          model: opts.model,
+          reasoningEffort: opts.reasoningEffort,
+          sandbox: opts.sandbox,
+          writableDirs: opts.writableDirs,
+          resolvedImages: opts.media?.resolvedImages,
+          lastMessagePath,
+          useSilentWorkerPrompt: opts.useSilentWorkerPrompt,
+          enforceStructuredOutput: opts.enforceStructuredOutput,
+          leanMode: opts.leanMode,
+          serviceTier: opts.serviceTier,
+          webSearch: opts.webSearch,
+          longContext: opts.longContext,
+          enableImageGeneration: opts.enableImageGeneration,
+          enrichedCatalogPath: opts.enrichedCatalogPath,
+          modelVerbosity: opts.modelVerbosity,
+        });
+
+    const child = spawn(binary, args, {
+      cwd: opts.cwd,
+      env: { ...process.env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    job.child = child;
+    this.jobs.set(jobId, job);
+
+    child.stdin.on('error', () => {});
+    child.stderr.on('data', (chunk) => {
+      const s = chunk.toString('utf8');
+      job.stderrTail = (job.stderrTail + s).slice(-8192);
+    });
+
+    if (useAppServer) {
+      this._wireAppServerSession(child, job, opts, promptText, logStream, finalize, onProgress);
+    } else {
+      child.stdin.end(promptText, 'utf8');
+      const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+      rl.on('line', (line) => {
+        if (!line.trim()) return;
+        logStream.write(line + '\n');
+        job.eventCount++;
+        this._handleExecJsonlLine(job, line, onProgress);
+      });
+      child.on('close', (code, signal) => {
+        const ok = code === 0 && job.errors.length === 0;
+        finalize(ok ? 'completed' : 'failed', code, signal);
+      });
+    }
 
     job.timeoutTimer = setTimeout(() => {
       if (!job.done) {
@@ -1664,16 +2530,12 @@ export class CodexRunner {
       finalize('failed', -1, null);
     });
 
-    child.on('close', (code, signal) => {
-      const ok = code === 0 && job.errors.length === 0;
-      finalize(ok ? 'completed' : 'failed', code, signal);
-    });
-
     if (opts.isAsync) {
       return {
         job_id: jobId,
         thread_id: job.threadId,
         lane: job.laneName,
+        transport,
         thread_reused: job.threadReused,
         auto_rotated_reason: job.autoRotatedReason,
         status: 'running',
@@ -1694,9 +2556,236 @@ export class CodexRunner {
     return await this.waitForJob(jobId, opts.timeoutSec + 5);
   }
 
+  _wireAppServerSession(child, job, opts, promptText, logStream, finalize, onProgress) {
+    const send = (obj) => {
+      try {
+        if (!child.killed && child.stdin.writable) {
+          child.stdin.write(JSON.stringify(obj) + '\n');
+        }
+      } catch {}
+    };
+
+    const outputSchema =
+      opts.enforceStructuredOutput && fs.existsSync(this.outputSchemaPath)
+        ? safeReadJson(this.outputSchemaPath)
+        : undefined;
+
+    const buildSandboxPolicy = () => {
+      if (opts.sandbox === 'danger-full-access') return { type: 'dangerFullAccess' };
+      if (opts.sandbox === 'read-only') return { type: 'readOnly', networkAccess: false };
+      const extraRoots = (opts.writableDirs || []).filter(Boolean).map((d) => path.resolve(d));
+      if (extraRoots.length > 0) {
+        return {
+          type: 'workspaceWrite',
+          writableRoots: [opts.cwd, ...extraRoots],
+          networkAccess: true,
+          excludeSlashTmp: false,
+          excludeTmpdirEnvVar: false,
+        };
+      }
+      return undefined;
+    };
+
+    const buildTurnInput = () => {
+      const items = [];
+      for (const img of opts.media?.resolvedImages || []) {
+        items.push({
+          type: 'localImage',
+          path: img.path,
+          detail: img.detail && img.detail !== 'auto' ? img.detail : null,
+        });
+      }
+      for (const aud of opts.media?.resolvedAudios || []) {
+        items.push({
+          type: 'localAudio',
+          path: aud.path,
+        });
+      }
+      items.push({ type: 'text', text: promptText });
+      return items;
+    };
+
+    let turnSettled = false;
+    const finishAppTurn = (okStatus, exitCode = 0) => {
+      if (turnSettled) return;
+      turnSettled = true;
+      if (child.pid) {
+        killProcessTree(child.pid);
+      }
+      finalize(okStatus, exitCode, null);
+    };
+
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl.on('line', (line) => {
+      if (!line.trim()) return;
+      logStream.write(line + '\n');
+      job.eventCount++;
+
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        return;
+      }
+
+      if (msg.id === 1) {
+        if (msg.error) {
+          job.errors.push(`app-server initialize error: ${msg.error.message || JSON.stringify(msg.error)}`);
+          finishAppTurn('failed', 1);
+          return;
+        }
+        send({ jsonrpc: '2.0', method: 'initialized' });
+        const commonThreadParams = {
+          model: opts.model,
+          cwd: opts.cwd,
+          approvalPolicy: 'never',
+          sandbox: opts.sandbox,
+          ...(opts.serviceTier ? { serviceTier: opts.serviceTier } : {}),
+        };
+        if (opts.invokeMode === 'resume') {
+          send({
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'thread/resume',
+            params: { ...commonThreadParams, threadId: opts.targetThreadId, excludeTurns: true },
+          });
+        } else if (opts.invokeMode === 'fork') {
+          send({
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'thread/fork',
+            params: { ...commonThreadParams, threadId: opts.targetThreadId, excludeTurns: true },
+          });
+        } else {
+          send({
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'thread/start',
+            params: { ...commonThreadParams, ephemeral: false },
+          });
+        }
+        return;
+      }
+
+      if (msg.id === 2) {
+        if (msg.error) {
+          job.errors.push(`app-server thread setup error: ${msg.error.message || JSON.stringify(msg.error)}`);
+          finishAppTurn('failed', 1);
+          return;
+        }
+        const tid = msg.result?.thread?.id || opts.targetThreadId;
+        if (tid) {
+          job.threadId = tid;
+          this.activeThreads.set(tid, job.id);
+          onProgress?.(
+            job.eventCount,
+            `Thread ${opts.invokeMode === 'fork' ? 'forked' : job.threadReused ? 'resumed' : 'started'} (${tid})`
+          );
+        }
+        const turnParams = {
+          threadId: job.threadId,
+          effort: opts.reasoningEffort,
+          input: buildTurnInput(),
+          ...(outputSchema ? { outputSchema } : {}),
+          ...(buildSandboxPolicy() ? { sandboxPolicy: buildSandboxPolicy() } : {}),
+        };
+        send({ jsonrpc: '2.0', id: 3, method: 'turn/start', params: turnParams });
+        return;
+      }
+
+      if (msg.id === 3 && msg.error) {
+        job.errors.push(`app-server turn/start error: ${msg.error.message || JSON.stringify(msg.error)}`);
+        finishAppTurn('failed', 1);
+        return;
+      }
+
+      if (!msg.method) return;
+
+      if (msg.method === 'error') {
+        const errMsg = msg.params?.error?.message || msg.params?.message || JSON.stringify(msg.params);
+        this._handleStreamError(job, errMsg);
+        return;
+      }
+
+      if (msg.method === 'thread/tokenUsage/updated' && msg.params?.tokenUsage?.total) {
+        const t = msg.params.tokenUsage.total;
+        job.usage = {
+          input_tokens: Number(t.inputTokens || 0),
+          cached_input_tokens: Number(t.cachedInputTokens || 0),
+          output_tokens: Number(t.outputTokens || 0),
+          reasoning_output_tokens: Number(t.reasoningOutputTokens || 0),
+        };
+        return;
+      }
+
+      if (msg.method === 'turn/completed') {
+        job.consecutiveReconnects = 0;
+        const tStatus = msg.params?.turn?.status;
+        if (msg.params?.turn?.error) {
+          const em = msg.params.turn.error.message || JSON.stringify(msg.params.turn.error);
+          job.errors.push(em);
+        }
+        const ok = tStatus === 'completed' && job.errors.length === 0;
+        finishAppTurn(ok ? 'completed' : 'failed', ok ? 0 : 1);
+        return;
+      }
+
+      const item = msg.params?.item;
+      if (!item) return;
+      job.consecutiveReconnects = 0;
+
+      if (msg.method === 'item/started' && item.type === 'commandExecution') {
+        this._handleCommandStarted(job, item.command || '', onProgress);
+        return;
+      }
+
+      if (msg.method === 'item/completed') {
+        if (item.type === 'commandExecution') {
+          this._handleCommandCompleted(
+            job,
+            item.command || '',
+            item.exitCode ?? null,
+            item.aggregatedOutput || '',
+            onProgress
+          );
+        } else if (item.type === 'fileChange') {
+          const changes = Array.isArray(item.changes) ? item.changes : [];
+          this._handleFileChangeCompleted(job, changes);
+        } else if (item.type === 'imageView' && item.path) {
+          if (!job.observedImageViews.includes(item.path)) {
+            job.observedImageViews.push(item.path);
+          }
+        } else if (item.type === 'webSearch') {
+          job.observedWebSearches.push({
+            query: truncateText(item.query || '', 180),
+            action: item.action?.type || 'search',
+          });
+        } else if (item.type === 'agentMessage' && typeof item.text === 'string') {
+          job.lastAgentMessage = item.text;
+        }
+      }
+    });
+
+    child.on('close', (code, signal) => {
+      if (!turnSettled) {
+        const ok = code === 0 && job.errors.length === 0 && Boolean(job.lastAgentMessage);
+        finalize(ok ? 'completed' : 'failed', code, signal);
+      }
+    });
+
+    send({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        clientInfo: { name: 'codex-executor', version: PLUGIN_VERSION },
+        capabilities: { experimentalApi: true },
+      },
+    });
+  }
+
   _updateLaneAfterJob(job) {
     if (!job.threadId) return;
-    // Never poison a hot lane with a guard-blocked rogue thread
     if (job.status === 'guard_blocked') return;
 
     let targetKey = job.trackLane ? job.laneKey : null;
@@ -1714,8 +2803,10 @@ export class CodexRunner {
     const sameThread = prev && prev.thread_id === job.threadId;
     const rs = job.rolloutStats;
     const ok = job.status === 'completed';
-    const preserveHotOnInterrupt =
-      (job.status === 'timed_out' || job.status === 'cancelled') &&
+    const preserveHotOnSoftStop =
+      (job.status === 'timed_out' ||
+        job.status === 'cancelled' ||
+        job.status === 'budget_reached') &&
       (job.observedCommands?.length || 0) > 0;
 
     const nextRec = {
@@ -1725,6 +2816,9 @@ export class CodexRunner {
       model: job.model,
       reasoning_effort: job.reasoningEffort,
       sandbox: job.sandbox,
+      web_search: job.webSearch,
+      long_context: Boolean(job.longContext),
+      context_window: rs?.context_window || (job.longContext ? LONG_CONTEXT_WINDOW : DEFAULT_CONTEXT_WINDOW),
       thread_id: job.threadId,
       turns: (sameThread ? prev.turns || 0 : 0) + 1,
       last_context_tokens:
@@ -1741,7 +2835,7 @@ export class CodexRunner {
       last_used_at: job.finishedAt || Date.now(),
       last_status: job.status,
       consecutive_failures:
-        ok || preserveHotOnInterrupt
+        ok || preserveHotOnSoftStop
           ? 0
           : (sameThread ? prev.consecutive_failures || 0 : 0) + 1,
     };
@@ -1750,7 +2844,7 @@ export class CodexRunner {
     this._saveLanes();
   }
 
-  _handleJsonlLine(job, line, onProgress) {
+  _handleExecJsonlLine(job, line, onProgress) {
     let evt;
     try {
       evt = JSON.parse(line);
@@ -1763,12 +2857,13 @@ export class CodexRunner {
       this.activeThreads.set(job.threadId, job.id);
       onProgress?.(
         job.eventCount,
-        `Thread ${job.threadReused ? 'resumed' : 'started'} (${evt.thread_id})`
+        `Thread ${job.mode === 'fork' ? 'forked' : job.threadReused ? 'resumed' : 'started'} (${evt.thread_id})`
       );
       return;
     }
 
     if (evt.type === 'turn.completed' && evt.usage) {
+      job.consecutiveReconnects = 0;
       job.usage = evt.usage;
       return;
     }
@@ -1779,111 +2874,45 @@ export class CodexRunner {
     }
 
     if (evt.type === 'error') {
-      job.errors.push(evt.message || evt.error?.message || JSON.stringify(evt));
+      this._handleStreamError(job, evt.message || evt.error?.message || JSON.stringify(evt));
       return;
     }
 
     const item = evt.item;
     if (!item) return;
 
-    const gc = job.guardConfig;
-    const gs = job.guardState;
+    job.consecutiveReconnects = 0;
 
     if (evt.type === 'item.started' && item.type === 'command_execution') {
-      const cmdStr = item.command || '';
-      job.activeCommand = truncateText(cmdStr, 200);
-
-      // Real-time dangerous command watchdog
-      if (gc.strictGuard && !gc.allowDestructive) {
-        const hitRule = checkDangerousCommand(cmdStr);
-        if (hitRule) {
-          this._triggerGuardKill(job, `Forbidden destructive command rule "${hitRule}"`, cmdStr);
-          return;
-        }
-      }
-
-      // Real-time command ceiling watchdog
-      if (gc.strictGuard && job.observedCommands.length + 1 > gc.maxCommands) {
-        this._triggerGuardKill(
-          job,
-          `Exceeded max_commands ceiling (${gc.maxCommands})`,
-          cmdStr
-        );
-        return;
-      }
-
-      onProgress?.(job.eventCount, `Exec: ${job.activeCommand}`);
+      this._handleCommandStarted(job, item.command || '', onProgress);
       return;
     }
 
     if (evt.type === 'item.completed') {
       if (item.type === 'command_execution') {
-        job.activeCommand = null;
-        const cmdStr = item.command || '';
-        const exitCode = item.exit_code ?? null;
-        const maxOut = exitCode === 0 ? 350 : 1200;
-        job.observedCommands.push({
-          command: truncateText(cmdStr, 400),
-          exit_code: exitCode,
-          output_preview: truncateText(item.aggregated_output || '', maxOut),
-        });
-
-        // Consecutive identical failing command spin-loop breaker
-        if (gc.strictGuard) {
-          const normCmd = cmdStr.replace(/\s+/g, ' ').trim();
-          if (typeof exitCode === 'number' && exitCode !== 0) {
-            if (gs.lastFailedCmd === normCmd) {
-              gs.identicalFailStreak++;
-            } else {
-              gs.lastFailedCmd = normCmd;
-              gs.identicalFailStreak = 1;
-            }
-            if (gs.identicalFailStreak >= DEFAULT_MAX_IDENTICAL_FAILS) {
-              gs.loopDetected = true;
-              this._triggerGuardKill(
-                job,
-                `Spin-loop detected: identical failing command repeated ${gs.identicalFailStreak} times without progress`,
-                cmdStr
-              );
-              return;
-            }
-          } else {
-            gs.lastFailedCmd = null;
-            gs.identicalFailStreak = 0;
-          }
-        }
-
-        onProgress?.(
-          job.eventCount,
-          `Done (exit=${exitCode ?? '?'}): ${truncateText(cmdStr, 100)}`
+        this._handleCommandCompleted(
+          job,
+          item.command || '',
+          item.exit_code ?? null,
+          item.aggregated_output || '',
+          onProgress
         );
       } else if (item.type === 'file_change') {
-        // File edits reset command fail-loop streak
-        gs.lastFailedCmd = null;
-        gs.identicalFailStreak = 0;
-
         const changes = Array.isArray(item.changes)
           ? item.changes
           : item.path || item.file_path
             ? [{ path: item.path || item.file_path, kind: item.kind || 'modified' }]
             : [];
-
-        for (const ch of changes) {
-          const rel = normalizeRelPath(ch.path || ch.file_path || '', job.cwd);
-          const kind = ch.kind || ch.type || 'modified';
-          job.observedFileEvents.push({ path: rel || 'unknown', kind });
-
-          if (gc.killOnScopeViolation && rel) {
-            const v = this._checkPathViolation(rel, gc, job.cwd);
-            if (v) {
-              this._triggerGuardKill(
-                job,
-                `Live file-scope violation on "${rel}" (${v.reason})`
-              );
-              return;
-            }
-          }
+        this._handleFileChangeCompleted(job, changes);
+      } else if ((item.type === 'image_view' || item.type === 'imageView') && item.path) {
+        if (!job.observedImageViews.includes(item.path)) {
+          job.observedImageViews.push(item.path);
         }
+      } else if (item.type === 'web_search' || item.type === 'webSearch') {
+        job.observedWebSearches.push({
+          query: truncateText(item.query || '', 180),
+          action: item.action?.type || 'search',
+        });
       } else if (item.type === 'agent_message' && typeof item.text === 'string') {
         job.lastAgentMessage = item.text;
       }
@@ -1958,6 +2987,7 @@ export class CodexRunner {
         job_id: r.job_id,
         thread_id: r.thread_id,
         lane: r.cache_metrics?.lane || 'default',
+        transport: r.cache_metrics?.transport || 'exec',
         status: r.status,
         model: r.model,
         reasoning_effort: r.reasoning_effort,
@@ -2007,9 +3037,37 @@ export class CodexRunner {
     const turnOut = rs ? rs.turn_output_tokens : job.usage?.output_tokens || 0;
     const turnReason = rs ? rs.turn_reasoning_tokens : job.usage?.reasoning_output_tokens || 0;
 
+    const lastCtx = rs?.last_context_tokens ?? 0;
+    const rotateThreshold = job.autoRotateTokens || DEFAULT_AUTO_ROTATE_TOKENS;
+    let continuation = null;
+    if (job.status === 'budget_reached' || job.status === 'timed_out') {
+      const overRotate = lastCtx >= rotateThreshold;
+      const hasProgress = (job.observedCommands?.length || 0) > 0 && Boolean(job.threadId);
+      continuation = {
+        can_resume_hot_lane: hasProgress && !overRotate,
+        recommended_action: overRotate
+          ? 'rotate_fresh_lane'
+          : hasProgress
+            ? 'resume_same_lane'
+            : 'retry_smaller_scope',
+        reason: overRotate
+          ? `Context reached ${lastCtx} tokens (>= ${rotateThreshold}); next call on lane "${job.laneName || 'default'}" will auto-rotate to a fresh thread.`
+          : hasProgress
+            ? `Hot thread preserved (${job.observedCommands.length} cmds executed); call codex_exec on lane "${job.laneName || 'default'}" to continue from cached context.`
+            : 'Stopped before tool progress; narrow the work order or check upstream availability.',
+      };
+    } else if (job.status === 'guard_blocked') {
+      continuation = {
+        can_resume_hot_lane: false,
+        recommended_action: 'inspect_violation',
+        reason: job.guardState?.blockedReason || 'Security or scope guardrail blocked execution.',
+      };
+    }
+
     return {
       job_id: job.id,
       thread_id: job.threadId,
+      ...(job.sourceThreadId ? { forked_from_thread_id: job.sourceThreadId } : {}),
       status: job.status,
       model: job.model,
       reasoning_effort: job.reasoningEffort,
@@ -2020,6 +3078,8 @@ export class CodexRunner {
       guard_audit: {
         strict_guard: Boolean(job.guardConfig?.strictGuard),
         passed: Boolean(job.guardState?.passed),
+        stop_kind: job.guardState?.stopKind || 'none',
+        budget_reached: Boolean(job.guardState?.budgetReached),
         blocked_reason: job.guardState?.blockedReason || null,
         offending_command: job.guardState?.offendingCommand || null,
         allowed_paths: job.guardConfig?.allowedPaths || [],
@@ -2039,10 +3099,17 @@ export class CodexRunner {
         commands_executed: job.observedCommands || [],
         failed_commands_count: failedCommandsCount,
         active_command: job.activeCommand || null,
+        images_viewed: job.observedImageViews || [],
+        web_searches: job.observedWebSearches || [],
+        media_attached: job.mediaStats || { images: 0, audios: 0, videos: 0 },
       },
       worker_ack: workerAck,
+      continuation,
       cache_metrics: {
         lane: job.laneName || 'default',
+        transport: job.transport || 'exec',
+        long_context: Boolean(job.longContext),
+        web_search: job.webSearch || DEFAULT_WEB_SEARCH,
         thread_reused: Boolean(job.threadReused),
         auto_rotated_reason: job.autoRotatedReason || null,
         turns_on_thread: laneRec?.turns || 1,
@@ -2052,10 +3119,12 @@ export class CodexRunner {
         turn_cache_hit_pct: turnIn > 0 ? round1((100 * turnCached) / turnIn) : 0,
         last_call_cache_hit_pct: rs?.last_call_cache_hit_pct ?? null,
         last_context_tokens: rs?.last_context_tokens ?? null,
+        context_window: rs?.context_window ?? (job.longContext ? LONG_CONTEXT_WINDOW : DEFAULT_CONTEXT_WINDOW),
         context_used_pct: rs?.context_used_pct ?? null,
         turn_output_tokens: turnOut,
         turn_reasoning_tokens: turnReason,
       },
+      warnings: job.warnings || [],
       errors: job.errors || [],
       stderr_tail: job.exitCode && job.exitCode !== 0 ? truncateText(job.stderrTail, 1200) : '',
       log_path: job.logPath,
@@ -2071,4 +3140,13 @@ export class CodexRunner {
   }
 }
 
-export { checkDangerousCommand, isTransientTempPath, pathMatchesAny, patternsOverlap };
+export {
+  PLUGIN_VERSION,
+  checkDangerousCommand,
+  classifyStreamError,
+  enrichCatalogModels,
+  isTransientTempPath,
+  pathMatchesAny,
+  patternsOverlap,
+  validateTaskText,
+};

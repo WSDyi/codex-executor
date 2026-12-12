@@ -1,54 +1,74 @@
 ---
 name: codex-orchestrator
 description: >-
-  Orchestration playbook for driving Codex CLI (gpt-6.2-sol, reasoning_effort=max)
-  as a strictly guarded, high-cache, minimal-output execution worker via the
+  Orchestration playbook for driving Codex CLI (gpt-6.3-astra, default reasoning_effort=medium)
+  as a strictly guarded, multimodal, high-cache, minimal-output execution engine via the
   codex-worker MCP server. Covers file-scope caging (allowed_paths/forbidden_paths),
-  real-time watchdog audits, workspace cache-lane reuse, and parallel codex_batch_exec.
+  UI/visual self-inspection (view_image), native image/audio/video inputs, codex_fork,
+  opt-in web_search and 1M long_context, workspace cache lanes, and parallel codex_batch_exec.
 ---
 
 # Codex Orchestrator Playbook
 
-Use this workflow when delegating concrete coding, refactoring, script execution, or debugging work to Codex through `codex-worker`.
+Use this workflow when delegating engineering, UI/visual implementation, debugging, or multimodal execution work to `gpt-6.3-astra` through `codex-worker`.
 
-## 1. Lock Specification & File Scope First
+## 1. Lock Specification, Copy & File Scope First
 
-Before calling `codex_exec` or `codex_batch_exec`:
-1. Inspect the target codebase (`read_file`) and finalize architecture, interfaces, UI tokens, and any user-facing text yourself.
-2. Specify explicit **`allowed_paths`** (including expected intermediate/render output directories such as `_build/renders/`) and **`forbidden_paths`** (e.g., `[".env", "package.json", "docs/"]`).
-3. Keep `strict_guard: true` and `auto_revert_violations: true` (default when scope paths are provided).
+Before calling `codex_exec`, `codex_batch_exec`, or `codex_fork`:
+1. Finalize architecture, module interfaces, and **all user-facing copy, labels, and documentation text** yourself in Antigravity (never ask Codex to author prose or marketing copy).
+2. For UI/visual tasks, supply exact copy strings and structural goals while letting `gpt-6.3-astra` execute layout, styling, color harmony, spacing, SVG graphics, and screenshot self-checks via `view_image`.
+3. Specify explicit **`allowed_paths`** (write whitelist, including render/screenshot directories such as `_build/renders/` or `preview.png`) and **`forbidden_paths`** (read-only / no-write paths — Codex may read them as inputs/references, never modify or delete them).
+4. Keep `strict_guard: true` and `auto_revert_violations: true` (default when scope paths are provided).
+5. On Windows under `workspace-write`, specify pure Python libraries (`openpyxl`, `pyxlsb`, `python-docx`, `python-pptx`, `libreoffice --headless`) rather than Office COM automation (`0x80070520` logon session restriction).
 
-## 2. Write Imperative, Unambiguous Work Orders
+## 2. Choose the Right Reasoning Effort & Capabilities
+
+- **Reasoning effort** (standard speed tier; omit `service_tier`):
+  - `profile: "fast"` (`low`): routine scripts, bulk edits, pure multimodal extraction.
+  - `profile: "balanced"` (`medium`, **default**): multi-file implementation, debugging, UI/visual craft + `view_image` self-inspection, and multimodal tasks.
+  - `profile: "heavy"` (`high`): flagship UI polish, complex cross-module architecture, intricate concurrency or security bugs.
+  - `reasoning_effort: "xhigh" | "max" | "ultra"`: reserve for exceptionally hard formal/algorithmic problems where 5–6 minute latency and 3x–6x output token cost are justified.
+- **Native multimodal inputs**:
+  - `images`: local image paths; add `image_detail: "original"` for dense UI mockups, small text, or pixel-level visual inspection.
+  - `audios`: local audio paths (`.wav`/`.mp3` native; `.m4a`/`.ogg`/`.flac`/`.aac`/`.opus`/`.webm` auto-transcoded via `ffmpeg`) passed natively via `localAudio`.
+  - `videos`: local video paths (`.mp4`/`.mov`/`.webm`/`.mkv`/`.avi`) — automatically extracts up to `video_max_frames` (default 8) timestamped keyframes + audio track via `ffmpeg` and feeds both natively to `gpt-6.3-astra`.
+- **Opt-in capabilities** (disabled by default to keep cold prefix lean at ~2.5k–3.5k tokens and stay below the 272K pricing cliff):
+  - `web_search: "live"` (or `"cached"`): enable only when the task needs live documentation or web lookup.
+  - `long_context: true`: opt-in 1.05M context window (auto-compact 900K) only when a single thread genuinely needs >272K tokens.
+
+## 3. Write Imperative, Unambiguous Work Orders
 
 ```text
 OBJECTIVE: <1 imperative sentence>
 EXACT SPEC:
-- <file 1>: <exact logic, signature, or behavior>
-- <file 2>: <exact logic, signature, or behavior>
+- <file 1>: <exact logic, signature, or visual layout spec>
+- <exact UI copy / labels if building a UI — verbatim>
 BOUNDARIES:
 - Touch ONLY files inside ALLOWED_PATHS.
-- Do not refactor unrelated code, reformat untouched lines, or add extra docs/files.
+- Do not write unrequested prose, reports, or marketing copy.
 VERIFY:
-- <exact build, lint, or test command>
+- <exact build, test, or render + view_image self-check command>
 ```
 
-## 3. Dispatch & Cache Strategy
+## 4. Dispatch, Fork & Cache Strategy
 
-- **Sequential repository work (`codex_exec`, default `profile: "max"`, `session_mode: "auto"`)**:
-  - Automatically reuses the workspace's warm cache lane for `(cwd, lane, model, effort, sandbox)`.
-  - Batch cohesive steps (implement + wire + test + fix) into a single Work Order so internal tool iterations stay on one cached prefix.
-  - For heavy compute workloads (e.g., long statistical regressions, large data pipelines, or multi-stage builds exceeding ~20 commands or ~15 minutes), split execution into 2–3 sequential turns on the **same `lane`** to retain warm prefix caching without risking single-turn timeouts.
+- **Sequential work (`codex_exec`, `session_mode: "auto"`)**:
+  - Automatically reuses the workspace's warm cache lane (including seamlessly across `exec` and multimodal `app-server` turns).
+  - Batch cohesive steps (implement + render/test + inspect + fix) into one Work Order.
+  - On `status: "budget_reached"` or `status: "timed_out"`, inspect `continuation.recommended_action`; when `can_resume_hot_lane: true`, call `codex_exec` on the same `lane` to continue immediately from cached context.
+- **Branch hot context (`codex_fork`)**:
+  - Fork a warm `thread_id` or `source_lane` into a new independent thread (optionally persisted to `target_lane`) to run read-only reviews, audits, or alternative implementations without mutating the source lane.
 - **Parallel independent modules (`codex_batch_exec` or concurrent `async: true` lanes)**:
   - Split independent subtasks with strictly disjoint `allowed_paths` and distinct `lane` names.
-  - Prefer `codex_batch_exec` for upfront disjoint-path validation; overlapping concurrent `codex_exec(async: true)` jobs in the same workspace are also tracked automatically by sibling-lane isolation when each lane declares explicit `allowed_paths`.
 - **Long-running tasks**:
   - Launch with `async: true` and `timeout_sec: 1200..3600`, monitor with `codex_job_status(job_id, wait_sec=30)`, and abort with `codex_job_cancel` if execution drifts.
 
-## 4. Mandatory Audit Checklist
+## 5. Mandatory Audit Checklist
 
 Verify every completed job in strict order:
-1. **`guard_audit`**: Confirm `passed: true`, empty `scope_violations`, `blocked_reason: null`, and `loop_detected: false`.
-2. **`observed_evidence`**: Check actual `files_changed`, `git_diff_stat`, and `commands_executed` (exit codes).
-3. **`cache_metrics`**: Review `last_call_cache_hit_pct`, `context_used_pct`, `turn_output_tokens`, and `turn_reasoning_tokens`. Reset via `codex_cache_manage(action="reset")` when switching to an unrelated topic.
-4. **`worker_ack`**: Minimal `{ ok, err }` signal only; never treat as ground truth without inspecting evidence.
-5. **Direct spot-check**: Read key modified files with `read_file` and re-run critical tests when needed.
+1. **`guard_audit`**: Confirm `passed: true`, `stop_kind: "none"`, empty `scope_violations`, `blocked_reason: null`, and `loop_detected: false`.
+2. **`observed_evidence`**: Check actual `files_changed`, `git_diff_stat`, `commands_executed` (exit codes), `images_viewed` (on visual self-check tasks), and `web_searches`.
+3. **`continuation` & `warnings`**: On `budget_reached` or `timed_out`, follow `continuation.recommended_action`; inspect `warnings` for any transient upstream reconnects.
+4. **`cache_metrics`**: Review `transport`, `last_call_cache_hit_pct`, `context_used_pct` (against `context_window`), `turn_output_tokens`, and `turn_reasoning_tokens`. Reset via `codex_cache_manage(action="reset")` when switching to an unrelated topic.
+5. **`worker_ack`**: Minimal `{ ok, err }` signal only; never treat as ground truth without inspecting evidence.
+6. **Direct spot-check**: Inspect key modified files and rendered screenshots with `read_file` and re-run critical checks when needed.
