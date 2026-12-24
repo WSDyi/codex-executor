@@ -1,8 +1,8 @@
 {
   "name": "codex-executor",
   "displayName": "Codex Executor",
-  "version": "2.0.0",
-  "description": "Antigravity orchestrator paired with Codex CLI (gpt-6.3-astra) as a guarded, multimodal, cache-optimized execution engine. Antigravity owns planning, architecture, copywriting, and verification; Codex executes scoped engineering, UI/visual craft with view_image self-inspection, and native image/audio/video tasks via MCP with runtime guardrails, workspace cache lanes, thread forking, and parallel batch dispatch.",
+  "version": "2.2.0",
+  "description": "Antigravity orchestrator paired with Codex CLI (gpt-6.3-astra) as a guarded, multimodal, cache-optimized execution engine. Supports Official OpenAI accounts natively (persistent mode, priority fast tier, native image generation, live quota telemetry) and custom providers, with runtime guardrails, workspace cache lanes, thread forking, and sync/async parallel batch dispatch.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "WSDyi",

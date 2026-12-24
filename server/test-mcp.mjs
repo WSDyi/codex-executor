@@ -8,10 +8,16 @@ import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import {
   PLUGIN_VERSION,
+  captureFsSnapshot,
   checkDangerousCommand,
   classifyStreamError,
+  diffFsSnapshots,
   enrichCatalogModels,
+  extractRolloutMetricsFromText,
+  isCliAtLeast,
   isTransientTempPath,
+  normalizeViewedImagePath,
+  parseCliVersion,
   pathMatchesAny,
   patternsOverlap,
   validateTaskText,
@@ -179,7 +185,92 @@ assert.equal(pathMatchesAny('src/sub/c.js', ['src/'], tempWorkDir), true);
 assert.equal(pathMatchesAny('SECRET.env', ['src/'], tempWorkDir), false);
 assert.equal(patternsOverlap('src/', 'src/a.js', tempWorkDir), true);
 assert.equal(patternsOverlap('src/a.js', 'src/b.js', tempWorkDir), false);
-console.log('PASS 0: Unit tests for guardrails, catalog enrichment, validation, error classification, transient filters, and scope matching');
+
+// Unit tests: non-Git captureFsSnapshot + truncation-safe diffFsSnapshots (prevents false deleted/created on cutoff shift)
+{
+  const snapDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-exec-snap-'));
+  try {
+    const oldTime = new Date(Date.now() - 120_000);
+    for (let i = 1; i <= 8; i++) {
+      const fp = path.join(snapDir, `d_0${i}.txt`);
+      fs.writeFileSync(fp, `existing-${i}\n`);
+      fs.utimesSync(fp, oldTime, oldTime);
+    }
+    const jobStart = Date.now() - 500;
+    const beforeShift = captureFsSnapshot(snapDir, 5, 4);
+    assert.equal(beforeShift.truncated, true);
+
+    // Creating a_new.txt alphabetically shifts d_05.txt past the 5-entry cutoff
+    fs.writeFileSync(path.join(snapDir, 'a_new.txt'), 'fresh\n');
+    const afterAdd = captureFsSnapshot(snapDir, 5, 4);
+    const diffAdd = diffFsSnapshots(beforeShift, afterAdd, snapDir, jobStart);
+    assert.deepEqual(
+      diffAdd.map((d) => `${d.kind}:${d.path}`),
+      ['created:a_new.txt'],
+      `Cutoff shift caused false diff on add: ${JSON.stringify(diffAdd)}`
+    );
+
+    // Removing a_new.txt shifts pre-existing d_05.txt back into the 5-entry window: must NOT report d_05.txt as newly created!
+    // Simulate jobStart2 occurring 10s after pre-existing files were created (fs.utimesSync only backdates mtime, not NTFS birthtime)
+    const jobStart2 = Date.now() + 10_000;
+    fs.rmSync(path.join(snapDir, 'a_new.txt'));
+    const afterRemove = captureFsSnapshot(snapDir, 5, 4);
+    const diffRemove = diffFsSnapshots(afterAdd, afterRemove, snapDir, jobStart2);
+    assert.deepEqual(
+      diffRemove.map((d) => `${d.kind}:${d.path}`),
+      ['deleted:a_new.txt'],
+      `Cutoff shift caused false created on pre-existing file: ${JSON.stringify(diffRemove)}`
+    );
+  } finally {
+    fs.rmSync(snapDir, { recursive: true, force: true });
+  }
+}
+
+// Unit tests: CLI semver parsing + 0.180 code-mode rollout telemetry extraction (ImageView file:/// URI, WebSearch, ImageGeneration)
+{
+  const v180 = parseCliVersion('codex-cli 0.180.0-alpha.5');
+  const v177 = parseCliVersion('codex-cli 0.177.4');
+  assert.equal(isCliAtLeast(v180, 0, 180, 0), true);
+  assert.equal(isCliAtLeast(v177, 0, 180, 0), false);
+  const sampleUri = process.platform === 'win32' ? 'file:///C:/tmp/fig%201.png' : 'file:///tmp/fig%201.png';
+  const normPath = normalizeViewedImagePath(sampleUri);
+  assert.ok(normPath && normPath.endsWith('fig 1.png') && !normPath.startsWith('file://'));
+
+  const fakeRollout = [
+    JSON.stringify({ type: 'event_msg', payload: { type: 'task_started' } }),
+    JSON.stringify({
+      type: 'event_msg',
+      payload: { type: 'item_completed', item: { type: 'ImageView', path: sampleUri } },
+    }),
+    JSON.stringify({
+      type: 'event_msg',
+      payload: { type: 'item_completed', item: { type: 'WebSearch', query: 'node test' } },
+    }),
+    JSON.stringify({
+      type: 'event_msg',
+      payload: { type: 'item_completed', item: { type: 'ImageGeneration', savedPath: sampleUri, status: 'completed' } },
+    }),
+    JSON.stringify({
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          model_context_window: 258400,
+          last_token_usage: { input_tokens: 5200, cached_input_tokens: 4800, output_tokens: 40, reasoning_output_tokens: 10 },
+          total_token_usage: { input_tokens: 5200, cached_input_tokens: 4800, output_tokens: 40, reasoning_output_tokens: 10 },
+        },
+      },
+    }),
+  ].join('\n');
+  const parsedStats = extractRolloutMetricsFromText(fakeRollout, 272000);
+  assert.equal(parsedStats.turn_viewed_images.length, 1);
+  assert.ok(parsedStats.turn_viewed_images[0].endsWith('fig 1.png'));
+  assert.equal(parsedStats.turn_web_searches.length, 1);
+  assert.equal(parsedStats.turn_web_searches[0].query, 'node test');
+  assert.equal(parsedStats.turn_images_generated.length, 1);
+  assert.equal(parsedStats.last_call_cache_hit_pct, 92.3);
+}
+console.log('PASS 0: Unit tests for guardrails, truncation-safe FS snapshots, 0.180 rollout/semver parsers, catalog enrichment, validation, error classification, transient filters, and scope matching');
 
 const child = spawn(process.execPath, [serverPath, `--data-dir=${tempDataDir}`], {
   stdio: ['pipe', 'pipe', 'pipe'],
@@ -260,24 +351,34 @@ async function main() {
     ]);
     console.log('PASS 2: tools/list =>', toolNames.join(', '));
 
-    // PASS 3: codex_health confirms gpt-6.3-astra + medium + enriched catalog + capabilities
+    // PASS 3: codex_health confirms 2.1.0, gpt-6.3-astra, auth_mode, capabilities & native/enriched catalog
     const healthResp = await rpc('tools/call', { name: 'codex_health', arguments: {} });
     const health = JSON.parse(healthResp.result.content[0].text);
     assert.equal(health.ok, true);
     assert.equal(health.version, PLUGIN_VERSION);
+    assert.ok(['official', 'custom_provider'].includes(health.auth_mode));
     assert.equal(health.defaults.model, 'gpt-6.3-astra');
     assert.equal(health.defaults.reasoning_effort, 'medium');
     assert.equal(health.defaults.approval_policy, 'never');
     assert.equal(health.defaults.web_search, 'disabled');
     assert.equal(health.capabilities.native_audio, true);
     assert.equal(health.capabilities.thread_fork, true);
-    if (health.catalog_check.source_catalog_path) {
+    assert.equal(health.capabilities.async_batch, true);
+    assert.equal(health.capabilities.live_progress_telemetry, true);
+    assert.equal(typeof health.cli_features?.native_cli_flags, 'boolean');
+    assert.equal(health.defaults.max_consecutive_reconnects, 15);
+    if (health.auth_mode === 'official') {
+      assert.equal(health.capabilities.persistent_mode, true);
+      assert.equal(health.capabilities.fast_service_tier, true);
+      assert.equal(health.catalog_check.native_official_catalog, true);
+      assert.equal(health.catalog_check.enriched_catalog_active, false);
+    } else if (health.catalog_check.source_catalog_path) {
       assert.equal(health.catalog_check.enriched_catalog_active, true);
       assert.equal(health.catalog_check.model_info?.apply_patch_tool_type, 'freeform');
       assert.ok(health.catalog_check.model_info?.input_modalities?.includes('audio'));
     }
     console.log(
-      `PASS 3: codex_health => ${PLUGIN_VERSION} model=${health.defaults.model} effort=${health.defaults.reasoning_effort} ffmpeg=${health.capabilities.video_ingestion} cli=${health.codex_version}`
+      `PASS 3: codex_health => ${PLUGIN_VERSION} auth=${health.auth_mode} nativeFlags=${health.cli_features.native_cli_flags} persistent=${health.capabilities.persistent_mode} model=${health.defaults.model} ffmpeg=${health.capabilities.video_ingestion} cli=${health.codex_version}`
     );
 
     // PASS 4: Fail-fast validation (empty task, missing media file, overlapping batch)
@@ -434,44 +535,56 @@ async function main() {
       `fork_hit=${forkRep.cache_metrics.last_call_cache_hit_pct}%`
     );
 
-    // PASS 8: Concurrent async codex_exec in non-Git dir with transient lock file
+    // PASS 8: Async codex_batch_exec in non-Git dir with transient lock file (non-blocking launch + sibling isolation)
     fs.writeFileSync(path.join(tempNonGitDir, '~$lock.pptx'), 'transient lock\n');
-    const [asyncA, asyncB] = await Promise.all([
-      rpc('tools/call', {
-        name: 'codex_exec',
-        arguments: {
-          cwd: tempNonGitDir,
-          lane: 'async-a',
-          profile: 'fast',
-          async: true,
-          allowed_paths: ['part_a.js'],
-          forbidden_paths: ['part_b.js'],
-          task: 'Create part_a.js exporting `exports.val = 11;` and verify with `node -e "console.log(require(\'./part_a.js\').val)"`.',
-        },
-      }),
-      rpc('tools/call', {
-        name: 'codex_exec',
-        arguments: {
-          cwd: tempNonGitDir,
-          lane: 'async-b',
-          profile: 'fast',
-          async: true,
-          allowed_paths: ['part_b.js'],
-          forbidden_paths: ['part_a.js'],
-          task: 'Create part_b.js exporting `exports.val = 22;` and verify with `node -e "console.log(require(\'./part_b.js\').val)"`.',
-        },
-      }),
-    ]);
-    const jobA = JSON.parse(asyncA.result.content[0].text);
-    const jobB = JSON.parse(asyncB.result.content[0].text);
-    const [repA, repB] = await Promise.all([pollJob(jobA.job_id), pollJob(jobB.job_id)]);
+    const asyncBatchResp = await rpc('tools/call', {
+      name: 'codex_batch_exec',
+      arguments: {
+        cwd: tempNonGitDir,
+        async: true,
+        profile: 'fast',
+        tasks: [
+          {
+            id: 'mod-a',
+            lane: 'async-a',
+            allowed_paths: ['part_a.js'],
+            forbidden_paths: ['part_b.js'],
+            task: 'Create part_a.js exporting `exports.val = 11;` and verify with `node -e "console.log(require(\'./part_a.js\').val)"`.',
+          },
+          {
+            id: 'mod-b',
+            lane: 'async-b',
+            allowed_paths: ['part_b.js'],
+            forbidden_paths: ['part_a.js'],
+            task: 'Create part_b.js exporting `exports.val = 22;` and verify with `node -e "console.log(require(\'./part_b.js\').val)"`.',
+          },
+        ],
+      },
+    });
+    const batchLaunch = JSON.parse(asyncBatchResp.result.content[0].text);
+    assert.equal(batchLaunch.status, 'running');
+    assert.ok(batchLaunch.batch_id?.startsWith('bx_'));
+    assert.equal(batchLaunch.total, 2);
+    assert.equal(batchLaunch.jobs.length, 2);
+    // Verify live_progress telemetry on running job via wait_sec=0
+    const liveSnapResp = await rpc('tools/call', {
+      name: 'codex_job_status',
+      arguments: { job_id: batchLaunch.jobs[0].job_id, wait_sec: 0 },
+    });
+    const liveSnap = JSON.parse(liveSnapResp.result.content[0].text);
+    if (liveSnap.status === 'running') {
+      assert.equal(typeof liveSnap.live_progress?.elapsed_sec, 'number');
+      assert.equal(typeof liveSnap.live_progress?.idle_since_last_event_sec, 'number');
+      assert.equal(typeof liveSnap.live_progress?.commands_completed, 'number');
+    }
+    const [repA, repB] = await Promise.all(batchLaunch.jobs.map((j) => pollJob(j.job_id)));
     assert.equal(repA.status, 'completed', `async-a failed: ${JSON.stringify(repA, null, 2)}`);
     assert.equal(repB.status, 'completed', `async-b failed: ${JSON.stringify(repB, null, 2)}`);
     assert.equal(repA.guard_audit.passed, true);
     assert.equal(repB.guard_audit.passed, true);
     assert.equal(fs.existsSync(path.join(tempNonGitDir, 'part_a.js')), true);
     assert.equal(fs.existsSync(path.join(tempNonGitDir, 'part_b.js')), true);
-    console.log('PASS 8: Concurrent async codex_exec in non-Git cwd isolated siblings cleanly');
+    console.log('PASS 8: Async codex_batch_exec returned immediately, reported live_progress & isolated siblings cleanly');
 
     // PASS 9: Soft command-budget stop (max_commands=1) preserves hot cache lane for auto-resume
     const budgetResp = await rpc('tools/call', {
@@ -516,7 +629,97 @@ async function main() {
       contRep.cache_metrics.last_call_cache_hit_pct + '%'
     );
 
-    // PASS 10: Compact codex_cache_manage status
+    // PASS 10: ignore_paths excludes external runtime log side-effects in non-Git cwd without touching forbidden_paths
+    fs.mkdirSync(path.join(tempNonGitDir, 'logs'), { recursive: true });
+    fs.writeFileSync(path.join(tempNonGitDir, 'logs', 'runtime.log'), 'boot\n');
+    fs.writeFileSync(path.join(tempNonGitDir, 'protected_ref.txt'), 'KEEP_INTACT\n');
+    const ignoreLaunchResp = await rpc('tools/call', {
+      name: 'codex_exec',
+      arguments: {
+        cwd: tempNonGitDir,
+        lane: 'ignore-paths-test',
+        profile: 'fast',
+        async: true,
+        allowed_paths: ['part_c.js'],
+        forbidden_paths: ['protected_ref.txt'],
+        ignore_paths: ['logs/*.log'],
+        task: 'Create part_c.js exporting `exports.ok = true;` and verify with `node -e "console.log(require(\'./part_c.js\').ok)"`.',
+      },
+    });
+    const ignoreHandle = JSON.parse(ignoreLaunchResp.result.content[0].text);
+    // Simulate an external background daemon updating logs/runtime.log while Codex executes
+    fs.appendFileSync(path.join(tempNonGitDir, 'logs', 'runtime.log'), 'daemon-tick\n');
+    const ignoreRep = await pollJob(ignoreHandle.job_id);
+    assert.equal(ignoreRep.status, 'completed', `ignore_paths test failed: ${JSON.stringify(ignoreRep, null, 2)}`);
+    assert.equal(ignoreRep.guard_audit.passed, true);
+    assert.ok(ignoreRep.guard_audit.ignored_explicit_paths.includes('logs/runtime.log'));
+    assert.equal(fs.readFileSync(path.join(tempNonGitDir, 'protected_ref.txt'), 'utf8'), 'KEEP_INTACT\n');
+    console.log('PASS 10: ignore_paths ignored external runtime log mutation cleanly while protecting forbidden_paths');
+
+    // PASS 11: Live view_image telemetry capture on 0.178-0.180+ code-mode exec turns
+    {
+      const checkPng = path.join(tempWorkDir, 'src', 'qa_check.png');
+      writeSplitPng(checkPng, [0, 0, 255], [255, 255, 0]);
+      const viResp = await rpc('tools/call', {
+        name: 'codex_exec',
+        arguments: {
+          cwd: tempWorkDir,
+          lane: 'view-image-telemetry',
+          profile: 'fast',
+          allowed_paths: ['src/qa_result.txt'],
+          task: 'Use the `view_image` tool to visually inspect `src/qa_check.png`, then write `<left>-<right>` (lowercase color names) to `src/qa_result.txt`.',
+        },
+      });
+      const viRep = JSON.parse(viResp.result.content[0].text);
+      assert.equal(viRep.status, 'completed', `view_image telemetry test failed: ${JSON.stringify(viRep, null, 2)}`);
+      assert.equal(viRep.guard_audit.passed, true);
+      assert.ok(
+        viRep.observed_evidence.images_viewed.some((p) => p.toLowerCase().includes('qa_check.png')),
+        `Expected qa_check.png in images_viewed, got: ${JSON.stringify(viRep.observed_evidence.images_viewed)}`
+      );
+      console.log(
+        'PASS 11: Live view_image telemetry captured on 0.180 =>',
+        JSON.stringify(viRep.observed_evidence.images_viewed),
+        'tool_calls=',
+        JSON.stringify(viRep.observed_evidence.tool_calls || {})
+      );
+    }
+
+    // PASS 12: Persistent Mode live test on Official OpenAI accounts + live quota_status check
+    if (health.capabilities.persistent_mode) {
+      const pLaunchResp = await rpc('tools/call', {
+        name: 'codex_exec',
+        arguments: {
+          cwd: tempWorkDir,
+          lane: 'persistent-test',
+          profile: 'persistent',
+          async: true,
+          allowed_paths: ['src/persist_check.js'],
+          task: 'Create src/persist_check.js exporting `exports.sum = (a, b) => a + b;` and verify with `node -e "const {sum}=require(\'./src/persist_check.js\'); if(sum(19,23)!==42) process.exit(1); console.log(42)"`.',
+        },
+      });
+      const pHandle = JSON.parse(pLaunchResp.result.content[0].text);
+      assert.equal(pHandle.status, 'running');
+      const pRep = await pollJob(pHandle.job_id);
+      assert.equal(pRep.status, 'completed', `persistent mode test failed: ${JSON.stringify(pRep, null, 2)}`);
+      assert.equal(pRep.reasoning_effort, 'persistent');
+      assert.equal(pRep.guard_audit.passed, true);
+      assert.equal(pRep.guard_audit.max_commands, 300);
+      assert.equal(
+        execFileSync(process.execPath, ['-e', "console.log(require('./src/persist_check.js').sum(19,23))"], {
+          cwd: tempWorkDir,
+          encoding: 'utf8',
+        }).trim(),
+        '42'
+      );
+      console.log(
+        `PASS 12: Persistent mode (profile="persistent") completed in ${(pRep.duration_ms / 1000).toFixed(1)}s, plan=${pRep.quota_status?.plan_type || 'n/a'}, 5h=${pRep.quota_status?.primary_5h?.used_percent ?? 'n/a'}%, 7d=${pRep.quota_status?.secondary_7d?.used_percent ?? 'n/a'}%`
+      );
+    } else {
+      console.log('PASS 12: Skipped persistent mode live check (not on Official OpenAI account)');
+    }
+
+    // PASS 13: Compact codex_cache_manage status
     const cacheResp = await rpc('tools/call', {
       name: 'codex_cache_manage',
       arguments: { action: 'status' },
@@ -525,7 +728,7 @@ async function main() {
     assert.ok(cacheStatus.warm_lanes >= 4);
     assert.ok(Array.isArray(cacheStatus.lanes));
     console.log(
-      'PASS 10: codex_cache_manage(status) =>',
+      'PASS 13: codex_cache_manage(status) =>',
       `warm=${cacheStatus.warm_lanes}, total=${cacheStatus.total_lanes}`
     );
 

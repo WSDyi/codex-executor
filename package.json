@@ -1,6 +1,6 @@
 {
   "name": "codex-executor",
-  "version": "2.0.0",
+  "version": "2.2.0",
   "description": "Antigravity orchestrator plugin for guarded, multimodal, cache-optimized Codex CLI execution (gpt-6.3-astra) over MCP.",
   "type": "module",
   "private": true,

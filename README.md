@@ -9,7 +9,7 @@
 <br />
 
 <p>
-  <a href="https://github.com/WSDyi/codex-executor/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/release-v2.0.0-0ea5e9?style=flat-square&labelColor=0f172a" alt="Release v2.0.0"></a>
+  <a href="https://github.com/WSDyi/codex-executor/releases/tag/v2.2.0"><img src="https://img.shields.io/badge/release-v2.2.0-0ea5e9?style=flat-square&labelColor=0f172a" alt="Release v2.2.0"></a>
   <img src="https://img.shields.io/badge/model-gpt--6.3--astra-6366f1?style=flat-square&labelColor=0f172a" alt="GPT-6.3 Astra">
   <img src="https://img.shields.io/badge/MCP-8%20tools-10b981?style=flat-square&labelColor=0f172a" alt="MCP 8 Tools">
   <img src="https://img.shields.io/badge/node-%3E%3D18%20·%200%20deps-475569?style=flat-square&labelColor=0f172a" alt="Node >= 18 Zero Deps">
@@ -36,8 +36,8 @@
 | :--- | :--- |
 | Requirement decomposition & architecture | Multi-file implementation, refactoring & debugging |
 | **All user-facing copywriting, prose & docs** | UI/CSS/SVG layout polish + `view_image` self-inspection |
-| Explicit file boundaries (`allowed_paths` / `forbidden_paths`) | Native `images`, `audios`, and `videos` perception |
-| Ground-truth diff, command & visual sign-off | Opt-in `web_search`, `1.05M` context, and warm `codex_fork` |
+| Explicit file boundaries (`allowed_paths` / `forbidden_paths` / `ignore_paths`) | Native `images`, `audios`, and `videos` perception |
+| Ground-truth diff, command, quota & visual sign-off | `persistent` long-horizon runs, `web_search`, `long_context`, `image_generation`, and warm `codex_fork` |
 
 ---
 
@@ -52,9 +52,9 @@
 ### What It Does Under the Hood
 
 - **Dual-transport multimodal engine** — Standard turns run on lightweight `codex exec`. When `audios`, `videos`, or `image_detail` (`original` / `high` / `low`) are attached, the runner seamlessly switches to `codex app-server --stdio` while sharing the exact same `thread_id`, guardrails, and prompt cache lane across turns. `.wav`/`.mp3` pass natively via `localAudio`; other audio/video formats extract frames and audio via `ffmpeg`.
-- **Runtime catalog overlay (zero `~/.codex` mutation)** — Automatically builds a cached capability overlay inside plugin data so `gpt-6.3-astra` gets native `apply_patch` (`file_change` events), `unified_exec`, parallel tool calls, `image_detail: "original"`, `model_verbosity="low"`, and native `audio` modality—even behind third-party API switchers or minimal catalogs.
-- **Engine-level runtime guardrails** — Every turn is supervised by a live JSONL watchdog: destructive shell command blocking (`git reset --hard`, force push, root wipes, dotfile edits, remote pipe exec), live `file_change` + post-run Git/FS scope verification with `auto_revert_violations`, overlapping sibling-lane isolation, transient temp/lock filtering (`~$*`, `ST_*.tmp`, `__pycache__`), spin-loop breaking, and soft `max_commands` budgets (`status: "budget_reached"` preserving the warm lane).
-- **Lean prefix, persistent lanes & `codex_fork`** — Disables desktop UI/plugin bloat and defaults `web_search="disabled"` + `approval_policy="never"`, cutting cold input tokens to **2.5k–3.5k**. Sequential work reuses warm lanes at **94%–98% cache hit**; `codex_fork` branches any hot thread or lane into an independent workspace branch without polluting the source thread.
+- **Official OpenAI Account native passthrough + custom provider overlay** — Detects auth mode automatically (`enrich_model_catalog: "auto"`). Official OpenAI accounts pass through live server metadata (`~/.codex/models_cache.json`) natively—unlocking **`persistent` mode** (long-horizon autonomous execution with scope locking), optional `service_tier: "priority"` (`"fast"`), native `image_generation`, and real-time 5h/7d `quota_status` telemetry. Custom providers automatically receive a cached enriched overlay inside plugin data with zero `~/.codex` mutation.
+- **Engine-level runtime guardrails** — Every turn is supervised by a live JSONL watchdog: destructive shell command blocking (`git reset --hard`, force push, root wipes, dotfile edits, remote pipe exec), live `file_change` + post-run Git/FS scope verification (`allowed_paths`, `forbidden_paths`, `ignore_paths`) with hardened truncation-safe non-Git snapshots (20,000-file cap + timestamp/existence verification) and safe `auto_revert_violations`, overlapping sibling-lane isolation, transient temp/lock filtering (`~$*`, `ST_*.tmp`, `__pycache__`), spin-loop breaking, and soft `max_commands` budgets (`status: "budget_reached"` preserving the warm lane).
+- **Lean prefix, native `0.180+` flags, persistent lanes & async parallel batches** — Automatically uses `codex-cli 0.180+` first-class flags (`--effort`, `--verbosity`, `--reasoning-summary`, `--web-search`, `--no-subagents`, `--no-read-memories`, `--ignore-rules`) with zero deprecation warnings while disabling desktop UI/plugin/MCP bloat, cutting cold-start input tokens by **~24.5%**. Sequential work reuses warm lanes at **97%–99% cache hit**; `codex_fork` branches any hot thread cleanly; `codex_batch_exec(async: true)` dispatches up to 6 disjoint parallel workers in background, with real-time `live_progress` and context telemetry on `codex_job_status`.
 
 ---
 
@@ -76,10 +76,11 @@ Calibrated across a 5-task suite (multi-file DAG scheduler + token bucket, 4-mod
 | `fast` / `worker` | `low` | Routine scripts, mechanical refactors, pure multimodal extraction |
 | `balanced` / `logic` *(default)* | `medium` | Multi-file engineering, debugging, UI craft + `view_image`, multimodal tasks |
 | `heavy` / `deep` | `high` | Flagship visual polish, complex cross-module architecture, concurrency/security bugs |
-| `xhigh` / `max` / `ultra` | `xhigh` / `max` / `ultra` | High-ambiguity formal algorithms where 3x–6x output cost and longer latency are justified |
+| `xhigh` / `max` / `ultra` | `xhigh` / `max` / `ultra` | High-ambiguity formal algorithms where longer latency and higher token cost are justified |
+| `persistent` *(Official account)* | `persistent` | Long-horizon autonomous execution & deep self-verification (auto `3600s` timeout / `300` cmd budget; pair with `async: true` + `allowed_paths`) |
 
-- **Speed tier**: Standard speed tier is left as default (`service_tier` omitted).
-- **272K pricing boundary**: Standard lanes soft-rotate at `185,000` tokens to remain below tiered >272K pricing. Pass `long_context: true` to opt into the `1.05M` window (`997,500` effective) only when a single thread requires it.
+- **Speed tier**: Standard speed tier is default (`service_tier` omitted). Pass `service_tier: "priority"` (or `"fast"` on Official accounts) only when faster latency is explicitly requested.
+- **Context window**: Standard lanes use the 272K window and soft-rotate at `185,000` tokens. Pass `long_context: true` to opt into the extended window (`872K` on Official accounts, `1.05M` on custom providers) only when a single thread requires it.
 
 </details>
 
@@ -121,14 +122,14 @@ All tools are served under the `codex-worker` stdio MCP server:
 
 | Tool | Purpose |
 | :--- | :--- |
-| `codex_exec` | Run a scoped Work Order with `allowed_paths`, `forbidden_paths`, `images` (`image_detail`), `audios`, `videos`, `web_search`, `long_context`, `profile`, `lane`, and `async` |
-| `codex_batch_exec` | Dispatch up to 6 independent Work Orders in parallel (max 4 concurrent) with upfront disjoint `allowed_paths` validation |
+| `codex_exec` | Run a scoped Work Order with `allowed_paths`, `forbidden_paths`, `ignore_paths`, `images` (`image_detail`), `audios`, `videos`, `web_search`, `long_context`, `enable_image_generation`, `service_tier`, `profile` (incl. `persistent`), `lane`, and `async` |
+| `codex_batch_exec` | Dispatch up to 6 independent Work Orders in parallel with upfront disjoint `allowed_paths` validation; supports `async: true` non-blocking dispatch for heavy (>3 min) batches |
 | `codex_resume` | Send a guarded follow-up directive to an existing `thread_id` with cache-identical flags |
 | `codex_fork` | Fork a warm `thread_id` or `source_lane` into an independent thread (optionally bound to `target_lane`) sharing the warm KV cache |
-| `codex_job_status` | Poll live command execution (`wait_sec`) or inspect final `guard_audit`, `observed_evidence`, `continuation`, and `cache_metrics` |
+| `codex_job_status` | Poll live execution (`wait_sec`, `live_progress`, live context fill % & idle stall age) or inspect final `guard_audit`, `observed_evidence`, `continuation`, `quota_status`, and `cache_metrics` |
 | `codex_job_cancel` | Immediately terminate a running Codex worker process tree |
 | `codex_cache_manage` | Inspect (`status`), reset (`reset`), or prune (`prune`) persistent workspace cache lanes |
-| `codex_health` | Check Codex binary discovery, CLI version, enriched catalog overlay, `ffmpeg`/`ffprobe` readiness, and active lanes |
+| `codex_health` | Check Codex binary discovery, CLI version, auth mode (`official` vs `custom_provider`), live `quota_status`, native capabilities, `ffmpeg`/`ffprobe` readiness, and active lanes |
 
 ---
 
@@ -138,7 +139,7 @@ All tools are served under the `codex-worker` stdio MCP server:
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `CODEX_DEFAULT_MODEL` | `gpt-6.3-astra` | Default Codex model slug |
-| `CODEX_DEFAULT_REASONING_EFFORT` | `medium` | Default reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`, `ultra`) |
+| `CODEX_DEFAULT_REASONING_EFFORT` | `medium` | Default reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`) |
 | `CODEX_DEFAULT_WEB_SEARCH` | `disabled` | Default native web search mode (`disabled`, `cached`, `indexed`, `live`) |
 | `CODEX_DEFAULT_VERBOSITY` | `low` | Default model output verbosity (`low`, `medium`, `high`) |
 | `CODEX_AUTO_ROTATE_TOKENS` | `185000` | Soft context threshold before rotating a standard-window lane |
@@ -146,6 +147,7 @@ All tools are served under the `codex-worker` stdio MCP server:
 | `CODEX_LANE_RETENTION_HOURS` | `24` | Retention cutoff for automatic pruning of `lanes.json` |
 | `CODEX_MAX_STORED_JOBS` | `200` | Maximum stored job log triplets retained on disk |
 | `CODEX_DEFAULT_MAX_COMMANDS` | `120` | Default per-job soft shell command budget |
+| `CODEX_MAX_CONSECUTIVE_RECONNECTS` | `15` | Transient network reconnect tolerance before aborting a job |
 | `CODEX_BIN` | *(auto)* | Optional explicit path to the `codex` binary |
 
 </details>

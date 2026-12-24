@@ -4,8 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
 
-const PLUGIN_VERSION = '2.0.0';
+const PLUGIN_VERSION = '2.2.0';
 const DEFAULT_MODEL = process.env.CODEX_DEFAULT_MODEL || 'gpt-6.3-astra';
 const DEFAULT_REASONING_EFFORT = process.env.CODEX_DEFAULT_REASONING_EFFORT || 'medium';
 const DEFAULT_WEB_SEARCH = process.env.CODEX_DEFAULT_WEB_SEARCH || 'disabled';
@@ -17,14 +18,21 @@ const DEFAULT_AUTO_ROTATE_TOKENS = Math.max(
 const LONG_CONTEXT_WINDOW = 1_050_000;
 const LONG_CONTEXT_AUTO_COMPACT = 900_000;
 const LONG_CONTEXT_AUTO_ROTATE = 750_000;
+const OFFICIAL_LONG_CONTEXT_WINDOW = 872_000;
+const OFFICIAL_LONG_CONTEXT_AUTO_COMPACT = 780_000;
+const OFFICIAL_LONG_CONTEXT_AUTO_ROTATE = 680_000;
 const DEFAULT_CONTEXT_WINDOW = 272_000;
+const MAX_TIMEOUT_SEC = 28_800; // up to 8h for persistent mode runs
+const MAX_COMMANDS_LIMIT = 1000;
+const PERSISTENT_DEFAULT_TIMEOUT_SEC = 3600;
+const PERSISTENT_DEFAULT_MAX_COMMANDS = 300;
 
 const DEFAULT_LANE_IDLE_MINUTES = Math.max(
   5,
   Number(process.env.CODEX_LANE_IDLE_MINUTES) || 45
 );
 const DEFAULT_MAX_COMMANDS = Math.min(
-  500,
+  MAX_COMMANDS_LIMIT,
   Math.max(5, Number(process.env.CODEX_DEFAULT_MAX_COMMANDS) || 120)
 );
 const DEFAULT_LANE_RETENTION_HOURS = Math.max(
@@ -40,9 +48,12 @@ const DEFAULT_MAX_STORED_JOBS = Math.max(
   Number(process.env.CODEX_MAX_STORED_JOBS) || 200
 );
 const DEFAULT_MAX_IDENTICAL_FAILS = 4;
-const DEFAULT_MAX_CONSECUTIVE_RECONNECTS = 8;
+const DEFAULT_MAX_CONSECUTIVE_RECONNECTS = Math.max(
+  4,
+  Number(process.env.CODEX_MAX_CONSECUTIVE_RECONNECTS) || 15
+);
 
-const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
 const VALID_SANDBOXES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
 const VALID_WEB_SEARCH = new Set(['disabled', 'cached', 'indexed', 'live']);
 const VALID_IMAGE_DETAIL = new Set(['auto', 'low', 'high', 'original']);
@@ -59,14 +70,15 @@ const PROFILE_TO_EFFORT = {
   xhigh: 'xhigh',
   max: 'max',
   ultra: 'ultra',
+  persistent: 'persistent',
 };
 
 const NATIVE_AUDIO_EXTS = new Set(['.wav', '.mp3']);
 const TRANSCODABLE_AUDIO_EXTS = new Set(['.m4a', '.ogg', '.flac', '.aac', '.opus', '.wma', '.webm']);
 const VIDEO_EXTS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.avi', '.m4v']);
 
-// Strip Codex desktop plugins/UI features (cuts cold input tokens to ~2.5k-3.5k)
-// Note: view_image, unified_image_budget, compaction_image_budget, unified_exec, shell_snapshot remain ON.
+// Strip Codex desktop plugins/UI features (cuts cold input tokens substantially)
+// Note: code_mode_host, view_image, unified_image_budget, compaction_image_budget, unified_exec, shell_snapshot remain ON.
 const DISABLED_BLOAT_FEATURES = [
   'plugins',
   'plugin_sharing',
@@ -87,10 +99,73 @@ const DISABLED_BLOAT_FEATURES = [
   'in_app_voice',
 ];
 
+// Additional stable bloat features introduced in codex-cli 0.180+
+const DISABLED_BLOAT_FEATURES_0180 = [
+  'browser_use_external',
+  'browser_use_full_cdp_access',
+  'browser_annotation_api',
+  'defer_goal_tools',
+  'hooks',
+  'external_agent_memory_import',
+  'model_catalog_in_context',
+  'model_catalog_lookup',
+  'sleep_tool',
+  'workspace_dependencies',
+  'tui_extensions_statusline',
+  'tui_multi_backend',
+  'tui_workspace',
+];
+
 const ENABLED_LEAN_FEATURES = [
   'skip_host_skill_discovery',
   'omit_skill_descriptions',
 ];
+
+function parseCliVersion(versionStr) {
+  if (!versionStr) return null;
+  const m = String(versionStr).match(/(\d+)\.(\d+)\.(\d+)/);
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    raw: String(versionStr).trim(),
+  };
+}
+
+function isCliAtLeast(ver, major, minor, patch = 0) {
+  if (!ver) return false;
+  if (ver.major !== major) return ver.major > major;
+  if (ver.minor !== minor) return ver.minor > minor;
+  return ver.patch >= patch;
+}
+
+function normalizeViewedImagePath(rawPath) {
+  if (!rawPath) return null;
+  const s = String(rawPath).trim();
+  if (!s) return null;
+  if (/^file:\/\//i.test(s)) {
+    try {
+      return fileURLToPath(s);
+    } catch {
+      return s;
+    }
+  }
+  return s;
+}
+
+function parseConfiguredMcpServers(cfgPath) {
+  const names = new Set(['node_repl']);
+  try {
+    const raw = fs.readFileSync(cfgPath, 'utf8');
+    const re = /^\s*\[mcp_servers\.([A-Za-z0-9_-]+)\]/gm;
+    let m;
+    while ((m = re.exec(raw)) !== null) {
+      if (m[1]) names.add(m[1]);
+    }
+  } catch {}
+  return [...names];
+}
 
 const IGNORED_FS_DIRS = new Set([
   '.git',
@@ -388,20 +463,29 @@ function captureGitState(cwd) {
   return { statusMap };
 }
 
-function captureFsSnapshot(rootDir, maxEntries = 800, maxDepth = 5) {
+function captureFsSnapshot(rootDir, maxEntries = 20_000, maxDepth = 8) {
   const snapshot = new Map();
   let count = 0;
+  let truncated = false;
 
   function walk(dir, depth) {
-    if (depth > maxDepth || count >= maxEntries) return;
+    if (depth > maxDepth) return;
+    if (count >= maxEntries) {
+      truncated = true;
+      return;
+    }
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
       return;
     }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const entry of entries) {
-      if (count >= maxEntries) break;
+      if (count >= maxEntries) {
+        truncated = true;
+        break;
+      }
       if (entry.isDirectory()) {
         if (IGNORED_FS_DIRS.has(entry.name)) continue;
         walk(path.join(dir, entry.name), depth + 1);
@@ -411,7 +495,11 @@ function captureFsSnapshot(rootDir, maxEntries = 800, maxDepth = 5) {
           const rel = path.relative(rootDir, full).replace(/\\/g, '/');
           if (isTransientTempPath(rel)) continue;
           const st = fs.statSync(full);
-          snapshot.set(rel, `${st.size}:${Math.trunc(st.mtimeMs)}`);
+          snapshot.set(rel, {
+            sig: `${st.size}:${Math.trunc(st.mtimeMs)}`,
+            birthtimeMs: Math.trunc(st.birthtimeMs || 0),
+            mtimeMs: Math.trunc(st.mtimeMs || 0),
+          });
           count++;
         } catch {}
       }
@@ -419,21 +507,54 @@ function captureFsSnapshot(rootDir, maxEntries = 800, maxDepth = 5) {
   }
 
   walk(rootDir, 0);
-  return { snapshot, truncated: count >= maxEntries };
+  return { snapshot, truncated };
 }
 
-function diffFsSnapshots(before, after) {
+function diffFsSnapshots(before, after, cwd = null, jobStartedAt = 0) {
   const changes = [];
   if (!before || !after) return changes;
-  for (const [rel, sig] of after.snapshot.entries()) {
-    if (!before.snapshot.has(rel)) {
-      changes.push({ path: rel, kind: 'created' });
-    } else if (before.snapshot.get(rel) !== sig) {
-      changes.push({ path: rel, kind: 'modified' });
+  const anyTruncated = Boolean(before.truncated || after.truncated);
+  const startCutoff = jobStartedAt > 0 ? jobStartedAt - 2000 : 0;
+
+  for (const [rel, afterMeta] of after.snapshot.entries()) {
+    const beforeMeta = before.snapshot.get(rel);
+    const afterSig = typeof afterMeta === 'string' ? afterMeta : afterMeta.sig;
+    const beforeSig = beforeMeta ? (typeof beforeMeta === 'string' ? beforeMeta : beforeMeta.sig) : null;
+
+    if (!beforeMeta) {
+      // Guard against truncation shifts falsely labeling pre-existing files as newly created
+      if (anyTruncated && startCutoff > 0 && typeof afterMeta === 'object') {
+        const newestTs = Math.max(afterMeta.birthtimeMs || 0, afterMeta.mtimeMs || 0);
+        if (newestTs > 0 && newestTs < startCutoff) {
+          continue;
+        }
+      }
+      changes.push({
+        path: rel,
+        kind: 'created',
+        birthtimeMs: typeof afterMeta === 'object' ? afterMeta.birthtimeMs : 0,
+        mtimeMs: typeof afterMeta === 'object' ? afterMeta.mtimeMs : 0,
+      });
+    } else if (beforeSig !== afterSig) {
+      changes.push({
+        path: rel,
+        kind: 'modified',
+        birthtimeMs: typeof afterMeta === 'object' ? afterMeta.birthtimeMs : 0,
+        mtimeMs: typeof afterMeta === 'object' ? afterMeta.mtimeMs : 0,
+      });
     }
   }
+
   for (const rel of before.snapshot.keys()) {
     if (!after.snapshot.has(rel)) {
+      // Never falsely report a truncated/shifted file as deleted if it still exists on disk
+      if (cwd) {
+        try {
+          if (fs.existsSync(path.join(cwd, rel))) {
+            continue;
+          }
+        } catch {}
+      }
       changes.push({ path: rel, kind: 'deleted' });
     }
   }
@@ -506,103 +627,218 @@ function findRolloutFile(threadId) {
   return walk(sessionsRoot, 0);
 }
 
+function normalizeRateLimits(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (!raw.primary && !raw.secondary && !raw.plan_type) return null;
+  const fmtWin = (w) =>
+    w && typeof w === 'object'
+      ? {
+          used_percent: Number(w.used_percent ?? 0),
+          window_minutes: Number(w.window_minutes ?? 0),
+          resets_at: w.resets_at ? new Date(Number(w.resets_at) * 1000).toISOString() : null,
+        }
+      : null;
+  return {
+    plan_type: raw.plan_type || null,
+    primary_5h: fmtWin(raw.primary),
+    secondary_7d: fmtWin(raw.secondary),
+    rate_limit_reached: raw.rate_limit_reached_type || null,
+  };
+}
+
+function readLatestQuotaStatus() {
+  const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+  const sessionsRoot = path.join(codexHome, 'sessions');
+  if (!fs.existsSync(sessionsRoot)) return null;
+  const now = new Date();
+  const candidates = [];
+  for (const offsetDays of [0, -1]) {
+    const d = new Date(now.getTime() + offsetDays * 86_400_000);
+    const dir = path.join(
+      sessionsRoot,
+      String(d.getFullYear()),
+      String(d.getMonth() + 1).padStart(2, '0'),
+      String(d.getDate()).padStart(2, '0')
+    );
+    try {
+      for (const f of fs.readdirSync(dir)) {
+        if (!f.endsWith('.jsonl')) continue;
+        const full = path.join(dir, f);
+        try {
+          const st = fs.statSync(full);
+          candidates.push({ full, mtimeMs: st.mtimeMs });
+        } catch {}
+      }
+    } catch {}
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const c of candidates.slice(0, 4)) {
+    try {
+      const raw = fs.readFileSync(c.full, 'utf8');
+      const lines = raw.split(/\r?\n/);
+      for (let i = lines.length - 1; i >= 0; i--) {
+        if (!lines[i].includes('"rate_limits"')) continue;
+        try {
+          const obj = JSON.parse(lines[i]);
+          const q = normalizeRateLimits(obj.payload?.rate_limits);
+          if (q) return q;
+        } catch {}
+      }
+    } catch {}
+  }
+  return null;
+}
+
+function extractRolloutMetricsFromText(raw, fallbackContextWindow = DEFAULT_CONTEXT_WINDOW, rolloutPath = null) {
+  const lines = String(raw || '').split(/\r?\n/);
+
+  let lastTurnStartIdx = 0;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (lines[i].includes('"task_started"')) {
+      lastTurnStartIdx = i;
+      break;
+    }
+  }
+
+  let lastCall = null;
+  let threadTotal = null;
+  let reportedContextWindow = null;
+  let latestQuota = null;
+  let turnApiCalls = 0;
+  let turnInput = 0;
+  let turnCached = 0;
+  let turnOutput = 0;
+  let turnReasoning = 0;
+  let prevSeenTotalKey = null;
+  const turnViewedImages = [];
+  const turnWebSearches = [];
+  const turnImagesGenerated = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line) continue;
+
+    if (i >= lastTurnStartIdx) {
+      // Legacy 0.177 direct view_image function call
+      if (line.includes('"view_image"')) {
+        try {
+          const obj = JSON.parse(line);
+          if (obj.type === 'response_item' && obj.payload?.name === 'view_image' && obj.payload?.arguments) {
+            const parsedArgs = JSON.parse(obj.payload.arguments);
+            const normImg = normalizeViewedImagePath(parsedArgs?.path);
+            if (normImg && !turnViewedImages.includes(normImg)) {
+              turnViewedImages.push(normImg);
+            }
+          }
+        } catch {}
+      }
+      // 0.178-0.180+ item_completed events (works inside code_mode_host / V8 exec as well as direct calls)
+      if (
+        line.includes('"item_completed"') &&
+        (line.includes('"ImageView"') || line.includes('"WebSearch"') || line.includes('"ImageGeneration"'))
+      ) {
+        try {
+          const obj = JSON.parse(line);
+          const item = obj.type === 'event_msg' && obj.payload?.type === 'item_completed' ? obj.payload.item : null;
+          if (item?.type === 'ImageView' && item.path) {
+            const normImg = normalizeViewedImagePath(item.path);
+            if (normImg && !turnViewedImages.includes(normImg)) {
+              turnViewedImages.push(normImg);
+            }
+          } else if (item?.type === 'WebSearch' && item.query) {
+            turnWebSearches.push({
+              query: truncateText(item.query || '', 180),
+              action: item.action?.type || 'search',
+            });
+          } else if (item?.type === 'ImageGeneration') {
+            turnImagesGenerated.push({
+              saved_path: normalizeViewedImagePath(item.saved_path || item.savedPath) || null,
+              status: item.status || 'completed',
+              revised_prompt:
+                item.revised_prompt || item.revisedPrompt
+                  ? truncateText(item.revised_prompt || item.revisedPrompt, 200)
+                  : null,
+            });
+          }
+        } catch {}
+      }
+    }
+
+    if (!line.includes('"token_count"')) continue;
+    let obj;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (obj.type !== 'event_msg' || obj.payload?.type !== 'token_count') continue;
+    const q = normalizeRateLimits(obj.payload?.rate_limits);
+    if (q) latestQuota = q;
+
+    const info = obj.payload?.info;
+    if (!info) continue;
+
+    if (typeof info.model_context_window === 'number' && info.model_context_window > 0) {
+      reportedContextWindow = info.model_context_window;
+    }
+
+    const lu = info.last_token_usage;
+    const tu = info.total_token_usage;
+    if (tu) threadTotal = tu;
+    if (!lu) continue;
+
+    const dedupKey = tu
+      ? `${tu.input_tokens}:${tu.cached_input_tokens}:${tu.output_tokens}:${tu.reasoning_output_tokens}`
+      : null;
+    if (dedupKey && dedupKey === prevSeenTotalKey) continue;
+    prevSeenTotalKey = dedupKey;
+
+    lastCall = lu;
+    if (i >= lastTurnStartIdx) {
+      turnApiCalls++;
+      turnInput += Number(lu.input_tokens || 0);
+      turnCached += Number(lu.cached_input_tokens || 0);
+      turnOutput += Number(lu.output_tokens || 0);
+      turnReasoning += Number(lu.reasoning_output_tokens || 0);
+    }
+  }
+
+  if (!lastCall && turnViewedImages.length === 0 && turnWebSearches.length === 0 && turnImagesGenerated.length === 0) {
+    return null;
+  }
+
+  const effectiveWindow = reportedContextWindow || fallbackContextWindow;
+  const lastIn = Number(lastCall?.input_tokens || 0);
+  const lastCached = Number(lastCall?.cached_input_tokens || 0);
+  return {
+    rollout_path: rolloutPath,
+    turn_api_calls: turnApiCalls,
+    turn_input_tokens: turnInput,
+    turn_cached_tokens: turnCached,
+    turn_cache_hit_pct: turnInput > 0 ? round1((100 * turnCached) / turnInput) : 0,
+    turn_output_tokens: turnOutput,
+    turn_reasoning_tokens: turnReasoning,
+    last_context_tokens: lastCall ? lastIn : null,
+    last_call_cached_tokens: lastCall ? lastCached : null,
+    last_call_cache_hit_pct: lastCall && lastIn > 0 ? round1((100 * lastCached) / lastIn) : null,
+    context_window: effectiveWindow,
+    context_used_pct: lastCall && effectiveWindow > 0 ? round1((100 * lastIn) / effectiveWindow) : null,
+    thread_total_input_tokens: Number(threadTotal?.input_tokens || 0),
+    thread_total_cached_tokens: Number(threadTotal?.cached_input_tokens || 0),
+    turn_viewed_images: turnViewedImages,
+    turn_web_searches: turnWebSearches,
+    turn_images_generated: turnImagesGenerated,
+    quota_status: latestQuota,
+  };
+}
+
 function readRolloutCacheStats(threadId, fallbackContextWindow = DEFAULT_CONTEXT_WINDOW) {
   const rolloutPath = findRolloutFile(threadId);
   if (!rolloutPath) return null;
 
   try {
     const raw = fs.readFileSync(rolloutPath, 'utf8');
-    const lines = raw.split(/\r?\n/);
-
-    let lastTurnStartIdx = 0;
-    for (let i = lines.length - 1; i >= 0; i--) {
-      if (lines[i].includes('"task_started"')) {
-        lastTurnStartIdx = i;
-        break;
-      }
-    }
-
-    let lastCall = null;
-    let threadTotal = null;
-    let reportedContextWindow = null;
-    let turnApiCalls = 0;
-    let turnInput = 0;
-    let turnCached = 0;
-    let turnOutput = 0;
-    let turnReasoning = 0;
-    let prevSeenTotalKey = null;
-    const turnViewedImages = [];
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (i >= lastTurnStartIdx && line.includes('"view_image"')) {
-        try {
-          const obj = JSON.parse(line);
-          if (obj.type === 'response_item' && obj.payload?.name === 'view_image' && obj.payload?.arguments) {
-            const parsedArgs = JSON.parse(obj.payload.arguments);
-            if (parsedArgs?.path) turnViewedImages.push(parsedArgs.path);
-          }
-        } catch {}
-      }
-
-      if (!line.includes('"token_count"')) continue;
-      let obj;
-      try {
-        obj = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (obj.type !== 'event_msg' || obj.payload?.type !== 'token_count') continue;
-      const info = obj.payload?.info;
-      if (!info) continue;
-
-      if (typeof info.model_context_window === 'number' && info.model_context_window > 0) {
-        reportedContextWindow = info.model_context_window;
-      }
-
-      const lu = info.last_token_usage;
-      const tu = info.total_token_usage;
-      if (tu) threadTotal = tu;
-      if (!lu) continue;
-
-      const dedupKey = tu
-        ? `${tu.input_tokens}:${tu.cached_input_tokens}:${tu.output_tokens}:${tu.reasoning_output_tokens}`
-        : null;
-      if (dedupKey && dedupKey === prevSeenTotalKey) continue;
-      prevSeenTotalKey = dedupKey;
-
-      lastCall = lu;
-      if (i >= lastTurnStartIdx) {
-        turnApiCalls++;
-        turnInput += Number(lu.input_tokens || 0);
-        turnCached += Number(lu.cached_input_tokens || 0);
-        turnOutput += Number(lu.output_tokens || 0);
-        turnReasoning += Number(lu.reasoning_output_tokens || 0);
-      }
-    }
-
-    if (!lastCall) return null;
-
-    const effectiveWindow = reportedContextWindow || fallbackContextWindow;
-    const lastIn = Number(lastCall.input_tokens || 0);
-    const lastCached = Number(lastCall.cached_input_tokens || 0);
-    return {
-      rollout_path: rolloutPath,
-      turn_api_calls: turnApiCalls,
-      turn_input_tokens: turnInput,
-      turn_cached_tokens: turnCached,
-      turn_cache_hit_pct: turnInput > 0 ? round1((100 * turnCached) / turnInput) : 0,
-      turn_output_tokens: turnOutput,
-      turn_reasoning_tokens: turnReasoning,
-      last_context_tokens: lastIn,
-      last_call_cached_tokens: lastCached,
-      last_call_cache_hit_pct: lastIn > 0 ? round1((100 * lastCached) / lastIn) : 0,
-      context_window: effectiveWindow,
-      context_used_pct: effectiveWindow > 0 ? round1((100 * lastIn) / effectiveWindow) : 0,
-      thread_total_input_tokens: Number(threadTotal?.input_tokens || 0),
-      thread_total_cached_tokens: Number(threadTotal?.cached_input_tokens || 0),
-      turn_viewed_images: turnViewedImages,
-    };
+    return extractRolloutMetricsFromText(raw, fallbackContextWindow, rolloutPath);
   } catch {
     return null;
   }
@@ -626,6 +862,8 @@ export class CodexRunner {
     this.activeThreads = new Map();
     this.cachedBinary = null;
     this.cachedBinaryAt = 0;
+    this.cachedVersionStr = null;
+    this.cachedCliVersion = null;
     this._catalogSourceSig = null;
     this._enrichedCatalogPath = null;
     this._completedSincePrune = 0;
@@ -635,14 +873,36 @@ export class CodexRunner {
     this._pruneStoredJobs();
   }
 
-  _discoverUserCatalogPath() {
+  _detectAuthConfig() {
     const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
-    const candidates = [];
+    const cfgPath = path.join(codexHome, 'config.toml');
+    let modelProvider = null;
+    let explicitCatalogPath = null;
     try {
-      const cfg = fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8');
-      const m = cfg.match(/^\s*model_catalog_json\s*=\s*['"]([^'"]+)['"]/m);
-      if (m && m[1]) candidates.push(m[1]);
+      const cfg = fs.readFileSync(cfgPath, 'utf8');
+      // Only inspect top-level keys (before first [section])
+      const topSection = cfg.split(/^\s*\[/m)[0] || '';
+      const pm = topSection.match(/^\s*model_provider\s*=\s*['"]([^'"]+)['"]/m);
+      if (pm && pm[1]) modelProvider = pm[1].trim();
+      const cm = topSection.match(/^\s*model_catalog_json\s*=\s*['"]([^'"]+)['"]/m);
+      if (cm && cm[1]) explicitCatalogPath = cm[1].trim();
     } catch {}
+
+    const isCustomProvider =
+      Boolean(modelProvider && modelProvider.toLowerCase() !== 'openai') ||
+      Boolean(explicitCatalogPath);
+    return {
+      authMode: isCustomProvider ? 'custom_provider' : 'official',
+      modelProvider: modelProvider || 'openai',
+      explicitCatalogPath,
+      codexHome,
+    };
+  }
+
+  _discoverUserCatalogPath() {
+    const { explicitCatalogPath, codexHome } = this._detectAuthConfig();
+    const candidates = [];
+    if (explicitCatalogPath) candidates.push(explicitCatalogPath);
     candidates.push(
       path.join(codexHome, 'models_cache.json'),
       path.join(codexHome, 'cc-switch-model-catalog.json')
@@ -659,8 +919,18 @@ export class CodexRunner {
     return null;
   }
 
-  _ensureEnrichedCatalog() {
-    const srcPath = this._discoverUserCatalogPath();
+  _ensureEnrichedCatalog(enrichMode = 'auto') {
+    if (enrichMode === false || enrichMode === 'false' || enrichMode === 'off') {
+      return null;
+    }
+    const authCfg = this._detectAuthConfig();
+    // On official OpenAI accounts (no custom model_provider / model_catalog_json), let Codex CLI
+    // use OpenAI's live server-synced models_cache.json natively so persistent mode, priority tier,
+    // image_generation, and future updates are never masked by a static overlay.
+    if (enrichMode === 'auto' && authCfg.authMode === 'official') {
+      return null;
+    }
+    const srcPath = authCfg.explicitCatalogPath || this._discoverUserCatalogPath();
     if (!srcPath) return null;
     try {
       const st = fs.statSync(srcPath);
@@ -974,6 +1244,7 @@ export class CodexRunner {
     webSearch,
     longContext,
     enableImageGeneration,
+    enableSubagents,
     enrichModelCatalog,
     modelVerbosity,
   }) {
@@ -990,7 +1261,8 @@ export class CodexRunner {
       webSearch: webSearch || DEFAULT_WEB_SEARCH,
       longContext: Boolean(longContext),
       enableImageGeneration: Boolean(enableImageGeneration),
-      enrichModelCatalog: Boolean(enrichModelCatalog),
+      enableSubagents: Boolean(enableSubagents),
+      enrichModelCatalog: String(enrichModelCatalog ?? 'auto'),
       modelVerbosity: modelVerbosity || DEFAULT_VERBOSITY,
     };
     return sha256Short(JSON.stringify(payload));
@@ -1068,6 +1340,10 @@ export class CodexRunner {
     for (const candidate of candidates) {
       try {
         if (candidate && fs.existsSync(candidate)) {
+          if (this.cachedBinary !== candidate) {
+            this.cachedVersionStr = null;
+            this.cachedCliVersion = null;
+          }
           this.cachedBinary = candidate;
           this.cachedBinaryAt = now;
           return candidate;
@@ -1078,6 +1354,28 @@ export class CodexRunner {
     throw new Error(
       'Unable to locate codex binary. Checked CODEX_BIN, PATH, WindowsApps OpenAI.Codex package, and ~/.codex/config.toml.'
     );
+  }
+
+  getCliVersion(forceRefresh = false) {
+    const binary = this.resolveCodexBinary(forceRefresh);
+    if (!forceRefresh && this.cachedVersionStr && this.cachedCliVersion) {
+      return {
+        binary,
+        versionStr: this.cachedVersionStr,
+        semver: this.cachedCliVersion,
+        supportsNativeFlags: isCliAtLeast(this.cachedCliVersion, 0, 180, 0),
+      };
+    }
+    const versionStr = execQuick(binary, ['--version']);
+    const semver = parseCliVersion(versionStr);
+    this.cachedVersionStr = versionStr;
+    this.cachedCliVersion = semver;
+    return {
+      binary,
+      versionStr,
+      semver,
+      supportsNativeFlags: isCliAtLeast(semver, 0, 180, 0),
+    };
   }
 
   findLaneRecord(cwd, laneName) {
@@ -1097,17 +1395,35 @@ export class CodexRunner {
   checkHealth() {
     let binary = null;
     let version = null;
+    let cliSemver = null;
+    let supportsNativeFlags = false;
     let binaryError = null;
     try {
-      binary = this.resolveCodexBinary(true);
-      version = execQuick(binary, ['--version']);
+      const info = this.getCliVersion(true);
+      binary = info.binary;
+      version = info.versionStr;
+      cliSemver = info.semver;
+      supportsNativeFlags = info.supportsNativeFlags;
     } catch (err) {
       binaryError = err.message;
     }
 
+    const authCfg = this._detectAuthConfig();
     const sourceCatalogPath = this._discoverUserCatalogPath();
-    const enrichedCatalogPath = this._ensureEnrichedCatalog();
+    const enrichedCatalogPath = this._ensureEnrichedCatalog('auto');
     const catalog = safeReadJson(enrichedCatalogPath || sourceCatalogPath);
+    const cacheClientVersion = catalog?.client_version || null;
+    const cacheFetchedAt = catalog?.fetched_at || null;
+    const cacheSemver = parseCliVersion(cacheClientVersion);
+    let cacheStaleWarning = null;
+    if (
+      authCfg.authMode === 'official' &&
+      cliSemver &&
+      cacheSemver &&
+      !isCliAtLeast(cacheSemver, cliSemver.major, cliSemver.minor, cliSemver.patch)
+    ) {
+      cacheStaleWarning = `models_cache.json was written by older client ${cacheClientVersion} (active CLI is ${version}); next Codex turn will auto-refresh official model capabilities.`;
+    }
 
     let defaultModelEntry = null;
     if (catalog && Array.isArray(catalog.models)) {
@@ -1122,6 +1438,7 @@ export class CodexRunner {
           apply_patch_tool_type: found.apply_patch_tool_type || null,
           supports_parallel_tool_calls: Boolean(found.supports_parallel_tool_calls),
           supports_image_detail_original: Boolean(found.supports_image_detail_original),
+          service_tiers: (found.service_tiers || []).map((t) => t.id || t),
           input_modalities: found.input_modalities || ['text', 'image'],
           supported_reasoning_levels: (found.supported_reasoning_levels || []).map((r) => r.effort),
         };
@@ -1130,6 +1447,13 @@ export class CodexRunner {
 
     const ffmpegBin = findExecutable('ffmpeg');
     const ffprobeBin = findExecutable('ffprobe');
+    const latestQuota = authCfg.authMode === 'official' ? readLatestQuotaStatus() : null;
+    const supportsPersistent = Boolean(
+      defaultModelEntry?.supported_reasoning_levels?.includes('persistent')
+    );
+    const supportsAudioModality = Boolean(
+      defaultModelEntry?.input_modalities?.includes('audio')
+    );
 
     const allLanes = this.listLanes();
     const warmLanes = allLanes.filter((l) => l.busy || l.idle_minutes <= DEFAULT_LANE_IDLE_MINUTES);
@@ -1137,9 +1461,17 @@ export class CodexRunner {
     return {
       ok: Boolean(binary && version),
       version: PLUGIN_VERSION,
+      auth_mode: authCfg.authMode,
+      model_provider: authCfg.modelProvider,
       codex_binary: binary,
       codex_version: version,
+      cli_features: {
+        native_cli_flags: supportsNativeFlags,
+        no_subagents_flag: supportsNativeFlags,
+        ignore_rules_flag: supportsNativeFlags,
+      },
       binary_error: binaryError,
+      quota_status: latestQuota,
       defaults: {
         model: DEFAULT_MODEL,
         profile: 'balanced',
@@ -1152,33 +1484,45 @@ export class CodexRunner {
         approval_policy: 'never',
         session_mode: 'auto',
         lean_mode: true,
-        enrich_model_catalog: true,
+        enrich_model_catalog: 'auto',
         strict_guard: true,
         allow_destructive: false,
         auto_revert_violations: true,
         max_commands: DEFAULT_MAX_COMMANDS,
+        persistent_default_max_commands: PERSISTENT_DEFAULT_MAX_COMMANDS,
+        persistent_default_timeout_sec: PERSISTENT_DEFAULT_TIMEOUT_SEC,
         max_identical_fail_retries: DEFAULT_MAX_IDENTICAL_FAILS,
+        max_consecutive_reconnects: DEFAULT_MAX_CONSECUTIVE_RECONNECTS,
         auto_rotate_tokens: DEFAULT_AUTO_ROTATE_TOKENS,
         lane_idle_minutes: DEFAULT_LANE_IDLE_MINUTES,
         lane_retention_hours: DEFAULT_LANE_RETENTION_HOURS,
         max_stored_jobs: DEFAULT_MAX_STORED_JOBS,
       },
       capabilities: {
+        persistent_mode: supportsPersistent || (authCfg.authMode === 'official' && Boolean(cacheStaleWarning)),
+        fast_service_tier: authCfg.authMode === 'official',
+        native_image_generation: authCfg.authMode === 'official',
         native_images: true,
         image_detail_original: true,
         view_image_self_check: true,
-        native_audio: true,
+        native_audio: supportsAudioModality || (authCfg.authMode === 'official' && Boolean(cacheStaleWarning)),
         audio_transcoding: Boolean(ffmpegBin),
         video_ingestion: Boolean(ffmpegBin),
         ffmpeg_path: ffmpegBin,
         ffprobe_path: ffprobeBin,
         thread_fork: true,
+        async_batch: true,
+        live_progress_telemetry: true,
         web_search: true,
-        long_context_1m: true,
+        long_context: true,
       },
       catalog_check: {
         source_catalog_path: sourceCatalogPath,
         enriched_catalog_active: Boolean(enrichedCatalogPath),
+        native_official_catalog: authCfg.authMode === 'official' && !enrichedCatalogPath,
+        cache_client_version: cacheClientVersion,
+        cache_fetched_at: cacheFetchedAt,
+        ...(cacheStaleWarning ? { cache_stale_warning: cacheStaleWarning } : {}),
         default_model_available: Boolean(defaultModelEntry),
         model_info: defaultModelEntry,
       },
@@ -1295,41 +1639,89 @@ export class CodexRunner {
     serviceTier,
     webSearch,
     longContext,
+    isOfficialAuth,
     enableImageGeneration,
+    enableSubagents,
     enrichedCatalogPath,
     modelVerbosity,
+    useNativeCliFlags = false,
+    invokeMode = 'exec',
+    cliSupports0180Features = false,
   }) {
     const flags = [];
-    // Keep ALL model/sandbox/feature/instruction flags 100% IDENTICAL across exec, resume, fork, and app-server
-    flags.push('-c', `model_reasoning_effort="${reasoningEffort}"`);
-    flags.push('-c', 'model_reasoning_summary="none"');
+    // Keep underlying thread settings identical across exec, resume, fork, and app-server.
+    // On codex-cli >= 0.180, use dedicated CLI flags on exec/resume/fork (zero deprecation warnings + --no-subagents).
+    if (useNativeCliFlags) {
+      flags.push('--effort', reasoningEffort);
+      flags.push('--reasoning-summary', 'none');
+      if (modelVerbosity) {
+        flags.push('--verbosity', modelVerbosity);
+      }
+      if (webSearch) {
+        flags.push('--web-search', webSearch);
+      }
+      flags.push('--ignore-rules');
+      if (invokeMode === 'exec') {
+        flags.push('-s', sandbox);
+        if (leanMode) {
+          flags.push('--no-read-memories');
+          flags.push(enableSubagents ? '--subagents' : '--no-subagents');
+        } else if (enableSubagents) {
+          flags.push('--subagents');
+        }
+      } else {
+        flags.push('-c', `sandbox_mode="${sandbox}"`);
+      }
+      if (serviceTier && invokeMode !== 'resume') {
+        flags.push('--service-tier', serviceTier);
+      }
+    } else {
+      flags.push('-c', `model_reasoning_effort="${reasoningEffort}"`);
+      flags.push('-c', 'model_reasoning_summary="none"');
+      flags.push('-c', `sandbox_mode="${sandbox}"`);
+      if (modelVerbosity) {
+        flags.push('-c', `model_verbosity="${modelVerbosity}"`);
+      }
+      if (webSearch) {
+        flags.push('-c', `web_search="${webSearch}"`);
+      }
+      if (serviceTier) {
+        flags.push('-c', `service_tier="${serviceTier}"`);
+      }
+    }
+
     flags.push('-c', 'hide_agent_reasoning=true');
     flags.push('-c', 'suppress_unstable_features_warning=true');
     flags.push('-c', 'approval_policy="never"');
     flags.push('-c', 'notify=[]');
-    flags.push('-c', `sandbox_mode="${sandbox}"`);
 
-    if (modelVerbosity) {
-      flags.push('-c', `model_verbosity="${modelVerbosity}"`);
-    }
-    if (webSearch) {
-      flags.push('-c', `web_search="${webSearch}"`);
-    }
     if (longContext) {
-      flags.push('-c', `model_context_window=${LONG_CONTEXT_WINDOW}`);
-      flags.push('-c', `model_auto_compact_token_limit=${LONG_CONTEXT_AUTO_COMPACT}`);
-    }
-    if (serviceTier) {
-      flags.push('-c', `service_tier="${serviceTier}"`);
+      const ctxWin = isOfficialAuth ? OFFICIAL_LONG_CONTEXT_WINDOW : LONG_CONTEXT_WINDOW;
+      const autoCompact = isOfficialAuth ? OFFICIAL_LONG_CONTEXT_AUTO_COMPACT : LONG_CONTEXT_AUTO_COMPACT;
+      flags.push('-c', `model_context_window=${ctxWin}`);
+      flags.push('-c', `model_auto_compact_token_limit=${autoCompact}`);
     }
     if (enrichedCatalogPath) {
       flags.push('-c', `model_catalog_json="${toTomlPath(enrichedCatalogPath)}"`);
     }
 
     if (leanMode) {
-      flags.push('-c', 'mcp_servers.node_repl.enabled=false');
+      const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+      for (const srvName of parseConfiguredMcpServers(path.join(codexHome, 'config.toml'))) {
+        flags.push('-c', `mcp_servers.${srvName}.enabled=false`);
+      }
       for (const feat of DISABLED_BLOAT_FEATURES) {
         flags.push('--disable', feat);
+      }
+      if (cliSupports0180Features) {
+        for (const feat of DISABLED_BLOAT_FEATURES_0180) {
+          flags.push('--disable', feat);
+        }
+      }
+      if (!enableSubagents) {
+        flags.push('--disable', 'multi_agent_v2');
+      } else {
+        flags.push('--enable', 'multi_agent_v2');
       }
       if (!enableImageGeneration) {
         flags.push('--disable', 'image_generation');
@@ -1339,8 +1731,9 @@ export class CodexRunner {
       for (const feat of ENABLED_LEAN_FEATURES) {
         flags.push('--enable', feat);
       }
-    } else if (enableImageGeneration) {
-      flags.push('--enable', 'image_generation');
+    } else {
+      if (enableImageGeneration) flags.push('--enable', 'image_generation');
+      if (enableSubagents) flags.push('--enable', 'multi_agent_v2');
     }
 
     if (useSilentWorkerPrompt && fs.existsSync(this.workerInstructionsPath)) {
@@ -1365,9 +1758,12 @@ export class CodexRunner {
     serviceTier,
     webSearch,
     longContext,
+    isOfficialAuth,
     enableImageGeneration,
+    enableSubagents,
     enrichedCatalogPath,
     modelVerbosity,
+    useNativeCliFlags = false,
   }) {
     const args =
       invokeMode === 'resume'
@@ -1386,9 +1782,14 @@ export class CodexRunner {
         serviceTier,
         webSearch,
         longContext,
+        isOfficialAuth,
         enableImageGeneration,
+        enableSubagents,
         enrichedCatalogPath,
         modelVerbosity,
+        useNativeCliFlags,
+        invokeMode,
+        cliSupports0180Features: useNativeCliFlags,
       })
     );
 
@@ -1426,9 +1827,12 @@ export class CodexRunner {
     serviceTier,
     webSearch,
     longContext,
+    isOfficialAuth,
     enableImageGeneration,
+    enableSubagents,
     enrichedCatalogPath,
     modelVerbosity,
+    cliSupports0180Features = false,
   }) {
     return [
       'app-server',
@@ -1441,14 +1845,22 @@ export class CodexRunner {
         serviceTier,
         webSearch,
         longContext,
+        isOfficialAuth,
         enableImageGeneration,
+        enableSubagents,
         enrichedCatalogPath,
         modelVerbosity,
+        useNativeCliFlags: false,
+        invokeMode: 'app-server',
+        cliSupports0180Features,
       }),
     ];
   }
 
-  _wrapPrompt(task, { invokeMode, enforceStructuredOutput, allowedPaths, forbiddenPaths, mediaManifestNotes }) {
+  _wrapPrompt(
+    task,
+    { invokeMode, enforceStructuredOutput, allowedPaths, forbiddenPaths, mediaManifestNotes, reasoningEffort }
+  ) {
     const tag = invokeMode === 'resume' ? '[NEXT]' : invokeMode === 'fork' ? '[FORK]' : '[WORK]';
     const lines = [tag];
     if (allowedPaths?.length) {
@@ -1457,6 +1869,11 @@ export class CodexRunner {
     if (forbiddenPaths?.length) {
       lines.push(
         `FORBIDDEN_PATHS (READ-ONLY — MAY READ AS INPUTS, NEVER MODIFY OR DELETE): ${forbiddenPaths.join(', ')}`
+      );
+    }
+    if (reasoningEffort === 'persistent') {
+      lines.push(
+        'PERSISTENT_MODE_SCOPE_LOCK: Channel all extra verification, edge-case hardening, and iterative refinement STRICTLY inside ALLOWED_PATHS. Never expand scope, touch forbidden files, or write unrequested prose/docs.'
       );
     }
     if (mediaManifestNotes?.length) {
@@ -1501,11 +1918,16 @@ export class CodexRunner {
         task: validateTaskText(t.task ?? t.instruction ?? t.prompt),
         allowed_paths: allowedPaths,
         forbidden_paths: forbiddenPaths,
+        ignore_paths: Array.isArray(t.ignore_paths)
+          ? t.ignore_paths.filter(Boolean)
+          : Array.isArray(params.ignore_paths)
+            ? params.ignore_paths.filter(Boolean)
+            : [],
         profile: t.profile || params.profile,
         reasoning_effort: t.reasoning_effort || params.reasoning_effort,
         model: t.model || params.model,
         sandbox: t.sandbox || params.sandbox || 'workspace-write',
-        timeout_sec: t.timeout_sec || params.timeout_sec || 900,
+        timeout_sec: t.timeout_sec || params.timeout_sec,
         strict_guard: t.strict_guard ?? params.strict_guard ?? true,
         allow_destructive: t.allow_destructive ?? params.allow_destructive ?? false,
         auto_revert_violations: t.auto_revert_violations ?? params.auto_revert_violations,
@@ -1515,6 +1937,8 @@ export class CodexRunner {
         service_tier: t.service_tier || params.service_tier,
         web_search: t.web_search || params.web_search,
         long_context: t.long_context ?? params.long_context,
+        enable_image_generation: t.enable_image_generation ?? params.enable_image_generation,
+        enable_subagents: t.enable_subagents ?? params.enable_subagents,
         images: t.images,
         audios: t.audios,
         videos: t.videos,
@@ -1553,6 +1977,58 @@ export class CodexRunner {
       }
     }
 
+    // Async batch mode: validate disjoint paths upfront, launch all jobs immediately, return job handles
+    // Prevents MCP client RPC timeouts on long (>3m) parallel visual, debugging, or persistent batches.
+    if (params.async) {
+      const batchId = `bx_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const launched = [];
+      for (let idx = 0; idx < normalized.length; idx++) {
+        const item = normalized[idx];
+        const siblingAllowedPaths = normalized
+          .filter((other, oIdx) => oIdx !== idx && other.cwdKey === item.cwdKey)
+          .flatMap((other) => other.allowed_paths);
+        const handle = await this.runTask({
+          mode: 'exec',
+          cwd: item.cwd,
+          task: item.task,
+          lane: item.lane,
+          model: item.model,
+          profile: item.profile,
+          reasoning_effort: item.reasoning_effort,
+          sandbox: item.sandbox,
+          timeout_sec: item.timeout_sec,
+          strict_guard: item.strict_guard,
+          allow_destructive: item.allow_destructive,
+          allowed_paths: item.allowed_paths,
+          forbidden_paths: item.forbidden_paths,
+          ignore_paths: item.ignore_paths,
+          sibling_allowed_paths: siblingAllowedPaths,
+          auto_revert_violations: item.auto_revert_violations,
+          max_commands: item.max_commands,
+          max_files_changed: item.max_files_changed,
+          session_mode: item.session_mode,
+          service_tier: item.service_tier,
+          web_search: item.web_search,
+          long_context: item.long_context,
+          enable_image_generation: item.enable_image_generation,
+          enable_subagents: item.enable_subagents,
+          images: item.images,
+          audios: item.audios,
+          videos: item.videos,
+          image_detail: item.image_detail,
+          video_max_frames: item.video_max_frames,
+          async: true,
+        });
+        launched.push({ id: item.id, lane: item.lane, ...handle });
+      }
+      return {
+        batch_id: batchId,
+        status: 'running',
+        total: launched.length,
+        jobs: launched,
+      };
+    }
+
     const results = new Array(normalized.length);
     let cursor = 0;
 
@@ -1580,6 +2056,7 @@ export class CodexRunner {
               allow_destructive: item.allow_destructive,
               allowed_paths: item.allowed_paths,
               forbidden_paths: item.forbidden_paths,
+              ignore_paths: item.ignore_paths,
               sibling_allowed_paths: siblingAllowedPaths,
               auto_revert_violations: item.auto_revert_violations,
               max_commands: item.max_commands,
@@ -1588,6 +2065,8 @@ export class CodexRunner {
               service_tier: item.service_tier,
               web_search: item.web_search,
               long_context: item.long_context,
+              enable_image_generation: item.enable_image_generation,
+              enable_subagents: item.enable_subagents,
               images: item.images,
               audios: item.audios,
               videos: item.videos,
@@ -1695,12 +2174,21 @@ export class CodexRunner {
       );
     }
 
+    const authCfg = this._detectAuthConfig();
+    const isOfficialAuth = authCfg.authMode === 'official';
+    const isPersistent = reasoningEffort === 'persistent';
+
     const longContext = Boolean(params.long_context);
     const enableImageGeneration = Boolean(params.enable_image_generation);
-    const enrichModelCatalog = params.enrich_model_catalog !== false;
-    const enrichedCatalogPath = enrichModelCatalog ? this._ensureEnrichedCatalog() : null;
+    const enableSubagents = Boolean(params.enable_subagents);
+    const enrichModelCatalog =
+      params.enrich_model_catalog === undefined || params.enrich_model_catalog === null
+        ? 'auto'
+        : params.enrich_model_catalog;
+    const enrichedCatalogPath = this._ensureEnrichedCatalog(enrichModelCatalog);
 
-    const timeoutSec = Math.min(Math.max(Number(params.timeout_sec) || 900, 15), 3600);
+    const defaultTimeout = isPersistent ? PERSISTENT_DEFAULT_TIMEOUT_SEC : 900;
+    const timeoutSec = Math.min(Math.max(Number(params.timeout_sec) || defaultTimeout, 15), MAX_TIMEOUT_SEC);
     const useSilentWorkerPrompt = params.use_silent_worker_prompt !== false;
     const enforceStructuredOutput = params.enforce_structured_output !== false;
     const leanMode = params.lean_mode !== false;
@@ -1711,6 +2199,9 @@ export class CodexRunner {
       : [];
     const forbiddenPaths = Array.isArray(params.forbidden_paths)
       ? params.forbidden_paths.map((p) => normalizeRelPath(p, cwd)).filter(Boolean)
+      : [];
+    const ignorePaths = Array.isArray(params.ignore_paths)
+      ? params.ignore_paths.map((p) => normalizeRelPath(p, cwd)).filter(Boolean)
       : [];
     const siblingAllowedPaths = Array.isArray(params.sibling_allowed_paths)
       ? params.sibling_allowed_paths.map((p) => normalizeRelPath(p, cwd)).filter(Boolean)
@@ -1724,22 +2215,32 @@ export class CodexRunner {
       params.kill_on_scope_violation !== undefined
         ? Boolean(params.kill_on_scope_violation)
         : strictGuard && hasScopeRules;
+    const defaultCmdBudget = isPersistent ? PERSISTENT_DEFAULT_MAX_COMMANDS : DEFAULT_MAX_COMMANDS;
     const maxCommands = Math.min(
-      500,
-      Math.max(1, Number(params.max_commands) || DEFAULT_MAX_COMMANDS)
+      MAX_COMMANDS_LIMIT,
+      Math.max(1, Number(params.max_commands) || defaultCmdBudget)
     );
     const maxFilesChanged =
       params.max_files_changed !== undefined && params.max_files_changed !== null
         ? Math.max(1, Number(params.max_files_changed))
         : null;
-    const serviceTier = params.service_tier ? String(params.service_tier).trim() : null;
+    let serviceTier = params.service_tier ? String(params.service_tier).trim().toLowerCase() : null;
+    if (serviceTier === 'default' || serviceTier === 'standard') {
+      serviceTier = null;
+    } else if (serviceTier === 'fast' && isOfficialAuth) {
+      serviceTier = 'priority';
+    }
 
     const isAsync = Boolean(params.async);
     const laneName = String(params.target_lane || params.lane || 'default').trim() || 'default';
     const sessionMode = params.fresh_session
       ? 'fresh'
       : String(params.session_mode || 'auto').trim().toLowerCase();
-    const defaultRotateForMode = longContext ? LONG_CONTEXT_AUTO_ROTATE : DEFAULT_AUTO_ROTATE_TOKENS;
+    const defaultRotateForMode = longContext
+      ? isOfficialAuth
+        ? OFFICIAL_LONG_CONTEXT_AUTO_ROTATE
+        : LONG_CONTEXT_AUTO_ROTATE
+      : DEFAULT_AUTO_ROTATE_TOKENS;
     const autoRotateTokens = Math.max(
       32_000,
       Number(params.auto_rotate_tokens) || defaultRotateForMode
@@ -1758,7 +2259,8 @@ export class CodexRunner {
       webSearch,
       longContext,
       enableImageGeneration,
-      enrichModelCatalog,
+      enableSubagents,
+      enrichModelCatalog: Boolean(enrichedCatalogPath),
       modelVerbosity,
     });
 
@@ -1850,8 +2352,10 @@ export class CodexRunner {
       serviceTier,
       webSearch,
       longContext,
+      isOfficialAuth,
       autoRotateTokens,
       enableImageGeneration,
+      enableSubagents,
       enrichModelCatalog,
       enrichedCatalogPath,
       modelVerbosity,
@@ -1860,6 +2364,7 @@ export class CodexRunner {
         allowDestructive,
         allowedPaths,
         forbiddenPaths,
+        ignorePaths,
         siblingAllowedPaths,
         autoRevertViolations,
         killOnScopeViolation,
@@ -2014,10 +2519,16 @@ export class CodexRunner {
         }
       }
     } else if (job.beforeFs && job.afterFs) {
-      for (const ch of diffFsSnapshots(job.beforeFs, job.afterFs)) {
+      for (const ch of diffFsSnapshots(job.beforeFs, job.afterFs, job.cwd, job.startedAt)) {
         const rel = normalizeRelPath(ch.path, job.cwd);
         if (rel) {
-          changedEntries.set(rel, { path: rel, kind: ch.kind, source: 'fs' });
+          changedEntries.set(rel, {
+            path: rel,
+            kind: ch.kind,
+            source: 'fs',
+            birthtimeMs: ch.birthtimeMs || 0,
+            mtimeMs: ch.mtimeMs || 0,
+          });
         }
       }
     }
@@ -2026,6 +2537,7 @@ export class CodexRunner {
     const autoReverted = [];
     const ignoredSiblingPaths = [];
     const ignoredTransientFiles = [];
+    const ignoredExplicitPaths = [];
     const ownEventPaths = new Set(
       (job.observedFileEvents || []).map((ev) => comparePathStr(normalizeRelPath(ev.path, job.cwd)))
     );
@@ -2039,6 +2551,17 @@ export class CodexRunner {
       if (!isOwnEvent && !inOwnAllowed && isTransientTempPath(item.path)) {
         changedEntries.delete(key);
         ignoredTransientFiles.push(item.path);
+        continue;
+      }
+
+      if (
+        !isOwnEvent &&
+        !inOwnAllowed &&
+        gc.ignorePaths?.length > 0 &&
+        pathMatchesAny(item.path, gc.ignorePaths, job.cwd)
+      ) {
+        changedEntries.delete(key);
+        ignoredExplicitPaths.push(item.path);
         continue;
       }
 
@@ -2079,10 +2602,38 @@ export class CodexRunner {
             }
           }
         } else if (item.kind === 'created') {
-          try {
-            fs.rmSync(abs, { recursive: true, force: true });
-            autoReverted.push({ path: item.path, action: 'deleted_created' });
-          } catch {}
+          // Non-Git safety lock: NEVER delete a file unless proven created during this job
+          // (either via Codex's own file_change event or birthtimeMs/mtimeMs >= job.startedAt - 2000).
+          let provenNewlyCreated = isOwnEvent;
+          if (!provenNewlyCreated) {
+            try {
+              const st = fs.statSync(abs);
+              const birthOrMod = st.birthtimeMs || st.mtimeMs || 0;
+              provenNewlyCreated = birthOrMod >= job.startedAt - 2000;
+            } catch {
+              provenNewlyCreated = false;
+            }
+          }
+          // Extra guard for forbidden_paths in non-Git workspaces: never blindly delete files
+          // inside forbidden_paths unless Codex itself emitted file_change or referenced the path
+          // in an executed command (prevents deleting concurrent external downloads in data_raw/).
+          if (provenNewlyCreated && !isOwnEvent && v.reason === 'matches_forbidden_paths') {
+            const base = path.basename(item.path).toLowerCase();
+            const relLower = item.path.toLowerCase();
+            const touchedByCmd = (job.observedCommands || []).some((c) => {
+              const cmdLower = String(c.command || '').toLowerCase();
+              return cmdLower.includes(base) || cmdLower.includes(relLower);
+            });
+            if (!touchedByCmd) {
+              provenNewlyCreated = false;
+            }
+          }
+          if (provenNewlyCreated) {
+            try {
+              fs.rmSync(abs, { recursive: true, force: true });
+              autoReverted.push({ path: item.path, action: 'deleted_created' });
+            } catch {}
+          }
         }
       }
     }
@@ -2115,9 +2666,14 @@ export class CodexRunner {
     gs.autoRevertedFiles = autoReverted;
     gs.ignoredSiblingPaths = ignoredSiblingPaths;
     gs.ignoredTransientFiles = ignoredTransientFiles;
+    gs.ignoredExplicitPaths = ignoredExplicitPaths;
     gs.maxFilesExceeded = maxFilesExceeded;
     gs.passed =
       !gs.securityBlocked && !gs.loopDetected && violations.length === 0 && !maxFilesExceeded;
+
+    if (job.status === 'timed_out' && gs.stopKind === 'none') {
+      gs.stopKind = 'timeout';
+    }
 
     if (!gs.passed && (job.status === 'completed' || job.status === 'budget_reached')) {
       job.status = 'guard_blocked';
@@ -2268,7 +2824,8 @@ export class CodexRunner {
   }
 
   async _spawnAndRun(opts, onProgress) {
-    const binary = this.resolveCodexBinary();
+    const cliInfo = this.getCliVersion();
+    const binary = cliInfo.binary;
     const jobId = `cx_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const logPath = path.join(this.jobsDir, `${jobId}.jsonl`);
     const lastMessagePath = path.join(this.jobsDir, `${jobId}.last.txt`);
@@ -2285,6 +2842,7 @@ export class CodexRunner {
       allowedPaths: opts.guardConfig.allowedPaths,
       forbiddenPaths: opts.guardConfig.forbiddenPaths,
       mediaManifestNotes: opts.media?.manifestNotes,
+      reasoningEffort: opts.reasoningEffort,
     });
 
     const job = {
@@ -2300,9 +2858,12 @@ export class CodexRunner {
       cwdKey: normalizeCwdKey(opts.cwd),
       model: opts.model,
       reasoningEffort: opts.reasoningEffort,
+      serviceTier: opts.serviceTier || null,
+      enableSubagents: Boolean(opts.enableSubagents),
       sandbox: opts.sandbox,
       webSearch: opts.webSearch,
       longContext: opts.longContext,
+      isOfficialAuth: opts.isOfficialAuth,
       binary,
       logPath,
       lastMessagePath,
@@ -2311,6 +2872,8 @@ export class CodexRunner {
       sourceThreadId: opts.invokeMode === 'fork' ? opts.targetThreadId : null,
       status: 'running',
       startedAt: Date.now(),
+      lastActivityAt: Date.now(),
+      _lastLiveRolloutReadAt: 0,
       finishedAt: null,
       exitCode: null,
       signal: null,
@@ -2323,11 +2886,14 @@ export class CodexRunner {
       finalGitDiffStat: null,
       observedCommands: [],
       observedFileEvents: [],
+      observedToolCalls: {},
       observedImageViews: [],
+      observedImagesGenerated: [],
       observedWebSearches: [],
       activeCommand: null,
       eventCount: 0,
       lastAgentMessage: null,
+      lastCommentary: null,
       usage: null,
       rolloutStats: null,
       errors: [],
@@ -2357,6 +2923,7 @@ export class CodexRunner {
         autoRevertedFiles: [],
         ignoredSiblingPaths: [],
         ignoredTransientFiles: [],
+        ignoredExplicitPaths: [],
         maxFilesExceeded: false,
         loopDetected: false,
         lastFailedCmd: null,
@@ -2410,7 +2977,11 @@ export class CodexRunner {
       } catch {}
 
       if (job.threadId) {
-        const fallbackWin = job.longContext ? LONG_CONTEXT_WINDOW : DEFAULT_CONTEXT_WINDOW;
+        const fallbackWin = job.longContext
+          ? job.isOfficialAuth
+            ? OFFICIAL_LONG_CONTEXT_WINDOW
+            : LONG_CONTEXT_WINDOW
+          : DEFAULT_CONTEXT_WINDOW;
         job.rolloutStats = readRolloutCacheStats(job.threadId, fallbackWin);
         if (job.rolloutStats?.turn_viewed_images?.length) {
           for (const p of job.rolloutStats.turn_viewed_images) {
@@ -2418,6 +2989,15 @@ export class CodexRunner {
               job.observedImageViews.push(p);
             }
           }
+        }
+        if (job.rolloutStats?.turn_web_searches?.length && job.observedWebSearches.length === 0) {
+          job.observedWebSearches.push(...job.rolloutStats.turn_web_searches);
+        }
+        if (
+          job.rolloutStats?.turn_images_generated?.length &&
+          job.observedImagesGenerated.length === 0
+        ) {
+          job.observedImagesGenerated.push(...job.rolloutStats.turn_images_generated);
         }
       }
 
@@ -2458,9 +3038,12 @@ export class CodexRunner {
           serviceTier: opts.serviceTier,
           webSearch: opts.webSearch,
           longContext: opts.longContext,
+          isOfficialAuth: opts.isOfficialAuth,
           enableImageGeneration: opts.enableImageGeneration,
+          enableSubagents: opts.enableSubagents,
           enrichedCatalogPath: opts.enrichedCatalogPath,
           modelVerbosity: opts.modelVerbosity,
+          cliSupports0180Features: cliInfo.supportsNativeFlags,
         })
       : this._buildExecArgs({
           invokeMode: opts.invokeMode,
@@ -2478,9 +3061,12 @@ export class CodexRunner {
           serviceTier: opts.serviceTier,
           webSearch: opts.webSearch,
           longContext: opts.longContext,
+          isOfficialAuth: opts.isOfficialAuth,
           enableImageGeneration: opts.enableImageGeneration,
+          enableSubagents: opts.enableSubagents,
           enrichedCatalogPath: opts.enrichedCatalogPath,
           modelVerbosity: opts.modelVerbosity,
+          useNativeCliFlags: cliInfo.supportsNativeFlags,
         });
 
     const child = spawn(binary, args, {
@@ -2507,6 +3093,7 @@ export class CodexRunner {
         if (!line.trim()) return;
         logStream.write(line + '\n');
         job.eventCount++;
+        job.lastActivityAt = Date.now();
         this._handleExecJsonlLine(job, line, onProgress);
       });
       child.on('close', (code, signal) => {
@@ -2620,6 +3207,7 @@ export class CodexRunner {
       if (!line.trim()) return;
       logStream.write(line + '\n');
       job.eventCount++;
+      job.lastActivityAt = Date.now();
 
       let msg;
       try {
@@ -2752,16 +3340,27 @@ export class CodexRunner {
           const changes = Array.isArray(item.changes) ? item.changes : [];
           this._handleFileChangeCompleted(job, changes);
         } else if (item.type === 'imageView' && item.path) {
-          if (!job.observedImageViews.includes(item.path)) {
-            job.observedImageViews.push(item.path);
+          const normImg = normalizeViewedImagePath(item.path);
+          if (normImg && !job.observedImageViews.includes(normImg)) {
+            job.observedImageViews.push(normImg);
           }
+        } else if (item.type === 'imageGeneration') {
+          job.observedImagesGenerated.push({
+            saved_path: item.savedPath || null,
+            status: item.status || 'completed',
+            revised_prompt: item.revisedPrompt ? truncateText(item.revisedPrompt, 200) : null,
+          });
         } else if (item.type === 'webSearch') {
           job.observedWebSearches.push({
             query: truncateText(item.query || '', 180),
             action: item.action?.type || 'search',
           });
         } else if (item.type === 'agentMessage' && typeof item.text === 'string') {
-          job.lastAgentMessage = item.text;
+          if (item.phase === 'commentary') {
+            job.lastCommentary = truncateText(item.text, 300);
+          } else {
+            job.lastAgentMessage = item.text;
+          }
         }
       }
     });
@@ -2815,10 +3414,18 @@ export class CodexRunner {
       cwd: job.cwd,
       model: job.model,
       reasoning_effort: job.reasoningEffort,
+      service_tier: job.serviceTier || null,
+      enable_subagents: Boolean(job.enableSubagents),
       sandbox: job.sandbox,
       web_search: job.webSearch,
       long_context: Boolean(job.longContext),
-      context_window: rs?.context_window || (job.longContext ? LONG_CONTEXT_WINDOW : DEFAULT_CONTEXT_WINDOW),
+      context_window:
+        rs?.context_window ||
+        (job.longContext
+          ? job.isOfficialAuth
+            ? OFFICIAL_LONG_CONTEXT_WINDOW
+            : LONG_CONTEXT_WINDOW
+          : DEFAULT_CONTEXT_WINDOW),
       thread_id: job.threadId,
       turns: (sameThread ? prev.turns || 0 : 0) + 1,
       last_context_tokens:
@@ -2904,17 +3511,35 @@ export class CodexRunner {
             ? [{ path: item.path || item.file_path, kind: item.kind || 'modified' }]
             : [];
         this._handleFileChangeCompleted(job, changes);
+      } else if (item.type === 'tool_call') {
+        const toolName = String(item.tool || item.name || 'unknown');
+        if (!job.observedToolCalls) job.observedToolCalls = {};
+        job.observedToolCalls[toolName] = (job.observedToolCalls[toolName] || 0) + 1;
       } else if ((item.type === 'image_view' || item.type === 'imageView') && item.path) {
-        if (!job.observedImageViews.includes(item.path)) {
-          job.observedImageViews.push(item.path);
+        const normImg = normalizeViewedImagePath(item.path);
+        if (normImg && !job.observedImageViews.includes(normImg)) {
+          job.observedImageViews.push(normImg);
         }
+      } else if (item.type === 'image_generation' || item.type === 'imageGeneration') {
+        job.observedImagesGenerated.push({
+          saved_path: item.saved_path || item.savedPath || null,
+          status: item.status || 'completed',
+          revised_prompt:
+            item.revised_prompt || item.revisedPrompt
+              ? truncateText(item.revised_prompt || item.revisedPrompt, 200)
+              : null,
+        });
       } else if (item.type === 'web_search' || item.type === 'webSearch') {
         job.observedWebSearches.push({
           query: truncateText(item.query || '', 180),
           action: item.action?.type || 'search',
         });
       } else if (item.type === 'agent_message' && typeof item.text === 'string') {
-        job.lastAgentMessage = item.text;
+        if (item.phase === 'commentary') {
+          job.lastCommentary = truncateText(item.text, 300);
+        } else {
+          job.lastAgentMessage = item.text;
+        }
       }
     }
   }
@@ -3030,12 +3655,54 @@ export class CodexRunner {
       }
     }
 
+    if (!job.done && job.threadId) {
+      const nowMs = Date.now();
+      if (nowMs - (job._lastLiveRolloutReadAt || 0) >= 3000) {
+        job._lastLiveRolloutReadAt = nowMs;
+        const fallbackWin = job.longContext
+          ? job.isOfficialAuth
+            ? OFFICIAL_LONG_CONTEXT_WINDOW
+            : LONG_CONTEXT_WINDOW
+          : DEFAULT_CONTEXT_WINDOW;
+        const liveRs = readRolloutCacheStats(job.threadId, fallbackWin);
+        if (liveRs) {
+          job.rolloutStats = liveRs;
+          if (liveRs.turn_viewed_images?.length) {
+            for (const p of liveRs.turn_viewed_images) {
+              if (!job.observedImageViews.includes(p)) {
+                job.observedImageViews.push(p);
+              }
+            }
+          }
+        }
+      }
+    }
+
     const rs = job.rolloutStats;
     const laneRec = job.laneKey ? this.lanes.get(job.laneKey) : null;
     const turnIn = rs ? rs.turn_input_tokens : job.usage?.input_tokens || 0;
     const turnCached = rs ? rs.turn_cached_tokens : job.usage?.cached_input_tokens || 0;
     const turnOut = rs ? rs.turn_output_tokens : job.usage?.output_tokens || 0;
     const turnReason = rs ? rs.turn_reasoning_tokens : job.usage?.reasoning_output_tokens || 0;
+
+    const liveProgress = !job.done
+      ? {
+          elapsed_sec: round1(durationMs / 1000),
+          idle_since_last_event_sec: round1(
+            Math.max(0, Date.now() - (job.lastActivityAt || job.startedAt)) / 1000
+          ),
+          commands_completed: (job.observedCommands || []).length,
+          failed_commands: failedCommandsCount,
+          file_events: (job.observedFileEvents || []).length,
+          ...(job.observedToolCalls && Object.keys(job.observedToolCalls).length > 0
+            ? { tool_calls: { ...job.observedToolCalls } }
+            : {}),
+          recent_commands: (job.observedCommands || []).slice(-3).map((c) => ({
+            command: truncateText(c.command || '', 120),
+            exit_code: c.exit_code,
+          })),
+        }
+      : null;
 
     const lastCtx = rs?.last_context_tokens ?? 0;
     const rotateThreshold = job.autoRotateTokens || DEFAULT_AUTO_ROTATE_TOKENS;
@@ -3075,6 +3742,7 @@ export class CodexRunner {
       cwd: job.cwd,
       exit_code: job.exitCode,
       duration_ms: durationMs,
+      ...(liveProgress ? { live_progress: liveProgress } : {}),
       guard_audit: {
         strict_guard: Boolean(job.guardConfig?.strictGuard),
         passed: Boolean(job.guardState?.passed),
@@ -3088,6 +3756,7 @@ export class CodexRunner {
         auto_reverted_files: job.guardState?.autoRevertedFiles || [],
         ignored_sibling_paths: job.guardState?.ignoredSiblingPaths || [],
         ignored_transient_files: job.guardState?.ignoredTransientFiles || [],
+        ignored_explicit_paths: job.guardState?.ignoredExplicitPaths || [],
         commands_count: (job.observedCommands || []).length,
         max_commands: job.guardConfig?.maxCommands ?? DEFAULT_MAX_COMMANDS,
         loop_detected: Boolean(job.guardState?.loopDetected),
@@ -3099,15 +3768,24 @@ export class CodexRunner {
         commands_executed: job.observedCommands || [],
         failed_commands_count: failedCommandsCount,
         active_command: job.activeCommand || null,
+        ...(job.observedToolCalls && Object.keys(job.observedToolCalls).length > 0
+          ? { tool_calls: { ...job.observedToolCalls } }
+          : {}),
+        ...(job.lastCommentary ? { last_commentary: job.lastCommentary } : {}),
         images_viewed: job.observedImageViews || [],
+        ...(job.observedImagesGenerated?.length
+          ? { images_generated: job.observedImagesGenerated }
+          : {}),
         web_searches: job.observedWebSearches || [],
         media_attached: job.mediaStats || { images: 0, audios: 0, videos: 0 },
       },
       worker_ack: workerAck,
       continuation,
+      ...(rs?.quota_status ? { quota_status: rs.quota_status } : {}),
       cache_metrics: {
         lane: job.laneName || 'default',
         transport: job.transport || 'exec',
+        ...(job.serviceTier ? { service_tier: job.serviceTier } : {}),
         long_context: Boolean(job.longContext),
         web_search: job.webSearch || DEFAULT_WEB_SEARCH,
         thread_reused: Boolean(job.threadReused),
@@ -3119,7 +3797,13 @@ export class CodexRunner {
         turn_cache_hit_pct: turnIn > 0 ? round1((100 * turnCached) / turnIn) : 0,
         last_call_cache_hit_pct: rs?.last_call_cache_hit_pct ?? null,
         last_context_tokens: rs?.last_context_tokens ?? null,
-        context_window: rs?.context_window ?? (job.longContext ? LONG_CONTEXT_WINDOW : DEFAULT_CONTEXT_WINDOW),
+        context_window:
+          rs?.context_window ??
+          (job.longContext
+            ? job.isOfficialAuth
+              ? OFFICIAL_LONG_CONTEXT_WINDOW
+              : LONG_CONTEXT_WINDOW
+            : DEFAULT_CONTEXT_WINDOW),
         context_used_pct: rs?.context_used_pct ?? null,
         turn_output_tokens: turnOut,
         turn_reasoning_tokens: turnReason,
@@ -3142,10 +3826,16 @@ export class CodexRunner {
 
 export {
   PLUGIN_VERSION,
+  captureFsSnapshot,
   checkDangerousCommand,
   classifyStreamError,
+  diffFsSnapshots,
   enrichCatalogModels,
+  extractRolloutMetricsFromText,
+  isCliAtLeast,
   isTransientTempPath,
+  normalizeViewedImagePath,
+  parseCliVersion,
   pathMatchesAny,
   patternsOverlap,
   validateTaskText,
